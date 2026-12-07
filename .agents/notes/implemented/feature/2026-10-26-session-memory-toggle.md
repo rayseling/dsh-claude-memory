@@ -50,7 +50,7 @@ Status: implemented
 ## Consequences
 
 - 收益:同一 dsh 进程里可以按会话关闭记忆,不需要改 profile;关闭后连磁盘 stat 都不做。
-- 代价:server 新增两个宿主接口——可选的 `commands` 注册和 `appendPluginRecord('plugin:claude-memory/mode')`;后者让 `@deepseek-ai/dsh-session`(>= 0.2.1-alpha.2)成为 peer 依赖;更旧的宿主只记一条警告、不注册 `/memory`,注入继续。client 半用 `slots`/`remote`/`remote.commands`/`sessions`/`locale`,并让 `dsh.client` 进入 web 构建。命令名 `memory` 若与别的插件冲突,注册失败只记警告,注入继续,但该会话无法切换。
+- 代价:server 新增两个宿主接口——可选的 `commands` 注册和 `appendPluginRecord('plugin:claude-memory/mode')`;后者让 `@deepseek-ai/dsh-session-store`(>= 0.2.3-alpha.4)成为 peer 依赖;缺少该导出时只记一条警告、不注册 `/memory`,注入继续。client 半用 `slots`/`remote`/`remote.commands`/`sessions`/`locale`,并让 `dsh.client` 进入 web 构建。命令名 `memory` 若与别的插件冲突,注册失败只记警告,注入继续,但该会话无法切换。
 - 关闭前已经注入的索引仍在模型上下文里;要真正无记忆,应在会话第一轮前关闭,或使用不装插件的 profile/preset。
 - shipped headless/ACP 没有命令 adapter,或宿主缺少 `appendPluginRecord` 时只能停在配置默认值;默认关意味着这类宿主要在 profile 里设 `enabledByDefault: true` 才会注入。后者加载时记警告。
 - 宿主对 plugin record 的格式迁移是 best-effort:普通续聊、fork、压缩会携带该记录,迁移若丢失它,开关回到配置默认值。

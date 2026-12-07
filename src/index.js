@@ -40,7 +40,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import * as dshSession from '@deepseek-ai/dsh-session'
+import * as dshSessionStore from '@deepseek-ai/dsh-session-store'
 import { locateMemoryIndex, readIndex, renderIndexMessage, renderWithdrawnMessage } from './locate.js'
 
 /** Stable Cordis plugin name. */
@@ -52,8 +52,8 @@ export const inject = ['sessionProjections']
 /** Producer-owned source kind of every message this plugin enters. */
 export const SOURCE_KIND = `plugin:${name}`
 
-/** Host plugin-record writer; absent before dsh-session 0.2.1-alpha.2. */
-const appendPluginRecord = dshSession.appendPluginRecord
+/** Host plugin-record writer exported by dsh-session-store. */
+const appendPluginRecord = dshSessionStore.appendPluginRecord
 
 /** Session projection key owned by this plugin. */
 export const PROJECTION_KEY = 'claudeMemory'
