@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session'
-import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
@@ -33,10 +33,17 @@ const scratch = () => realpathSync(mkdtempSync(join(tmpdir(), 'dsh-claude-memory
 
 let sessionCounter = 0
 
+/** Minimal in-memory SessionDataService for real Session and projection tests. */
+class TestSessionDataService extends SessionDataService {
+  createData(header, options) {
+    return Promise.resolve(new ArraySessionData(checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'), this))
+  }
+}
+
 /** Create and publish a real Session backed by ArraySessionData. */
 function openRealSession(ctx, rawId, events = []) {
   const id = SessionId(rawId)
-  const data = new ArraySessionData(checkSessionLog(id, buildSessionHeader(id), [...events], undefined, 'snapshot'))
+  const data = new ArraySessionData(checkSessionLog(id, buildSessionHeader(id), [...events], undefined, 'snapshot'), ctx.sessionData)
   const session = ctx.sessions.prepare(data, { mode: events.length === 0 ? 'create' : 'restore' })
   ctx.sessions.enter(session)
   ctx.sessions.announce(session)
@@ -46,6 +53,7 @@ function openRealSession(ctx, rawId, events = []) {
 /** A real Session so `appendPluginRecord` can commit the mode record. */
 async function newRealSession() {
   const ctx = new Context()
+  await ctx.plugin(TestSessionDataService)
   await ctx.plugin(SessionStore)
   return openRealSession(ctx, `memory-command-${++sessionCounter}`)
 }
@@ -306,21 +314,22 @@ test('a throwing switch append leaves the mode unchanged and reports an error', 
 
 test('the real projection service restores the switch from the committed log', async () => {
   const ctx = new Context()
+  await ctx.plugin(TestSessionDataService)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(CommandRuntime)
   await apply(ctx, Config({}))
   const session = openRealSession(ctx, `memory-real-${++sessionCounter}`)
   const agent = { id: session.id, session }
-  assert.deepEqual(ctx.sessionProjections.snapshot(session).values[MODE_PROJECTION_KEY], { enabled: false })
+  assert.deepEqual(ctx.sessionProjections.getProjections(session).values[MODE_PROJECTION_KEY], { enabled: false })
   const execution = await ctx.commands.execute(agent, '/memory on', [], new AbortController().signal)
   assert.ok(execution)
   assert.equal(execution.result.kind, 'success')
   assert.ok(Number.isInteger(execution.result.sourceEventSeq))
-  assert.deepEqual(ctx.sessionProjections.snapshot(session).values[MODE_PROJECTION_KEY], { enabled: true })
+  assert.deepEqual(ctx.sessionProjections.getProjections(session).values[MODE_PROJECTION_KEY], { enabled: true })
   assert.ok(session.snapshotEvents().some((event) => event.type === MODE_EVENT_TYPE && event.ignorable === true))
   const restored = openRealSession(ctx, `memory-real-${++sessionCounter}`, session.snapshotEvents())
-  assert.deepEqual(ctx.sessionProjections.snapshot(restored).values[MODE_PROJECTION_KEY], { enabled: true })
+  assert.deepEqual(ctx.sessionProjections.getProjections(restored).values[MODE_PROJECTION_KEY], { enabled: true })
 })
 
 test('on the shipped default a session enters nothing until /memory on', async () => {
