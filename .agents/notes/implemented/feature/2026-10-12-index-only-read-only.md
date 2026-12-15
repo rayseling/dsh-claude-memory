@@ -8,9 +8,9 @@ Status: implemented
 
 ## Decision
 
-与 Claude Code 完全一致:只注入索引,上限 200 行 / 25,000 UTF-16 code unit(文档写 25KB,claude-code#97453 实测为 code unit,未被维护者确认),先到为准;截断永远落在完整字符边界,首行超限时给前缀。条目文件不预加载,注入文本告诉模型只在相关时 `cat`。
+与上游各自加载方式对齐:Claude Code 只注入 `MEMORY.md` 索引(上限 200 行 / 25,000 UTF-16 code unit,先到为准);Codex 只注入全局 `memory_summary.md`(默认上限 10,000 UTF-8 bytes);Antigravity 内联 `always_on` 与独立规则文件、`model_decision` / `glob` 只输出按需索引行(单文件 24,000 B、整条快照 32,000 B,详见[多来源设计](2026-12-15-multi-source-memory.md))。截断永远落在完整字符边界;条目文件不预加载,提示语要求模型只在相关时 `cat`。
 
-插件对 `~/.claude` 永远只读:不创建、不修改、不删除任何文件;注入文本也要求模型不这么做。记忆由 Claude Code 维护。
+插件对 `~/.claude`、`~/.codex`、`~/.gemini` 与仓库内 AGY 规则永远只读:不创建、不修改、不删除任何文件;注入文本也要求模型不这么做,并声明外部记忆不覆盖当前用户指令与宿主约束。
 
 ## Alternatives considered
 
@@ -22,4 +22,4 @@ Status: implemented
 
 - 收益:上下文占用有硬上限,行为与 Claude Code 可逐条对照。
 - 代价:Claude Code 改了上限或截断规则,这里要同步改默认值(走 `Config`,默认值就是 Claude Code 的值)。
-- 不做的事:不写记忆、不做摘要、不做检索、不加 UI。
+- 不做的事:不写记忆、不做摘要、不做检索;UI 只做模型选择旁的来源开关菜单。

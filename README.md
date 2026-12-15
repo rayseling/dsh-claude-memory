@@ -1,58 +1,55 @@
 # dsh-claude-memory
 
-让 DeepSeek Harness 在任何工作目录下都拿到 Claude Code 为该项目维护的持久记忆,加载方式与 Claude Code 自己一致:会话第一步注入 `MEMORY.md` 索引,条目文件由模型按需读取。
+DeepSeek Harness 的只读跨 Agent 记忆插件:按会话开关在每轮第一步注入 **Claude Code**、**Codex** 与 **Antigravity (AGY)** 维护的持久记忆或规则索引,详情文件由模型按需 `cat` 读取。
 
-Gives a DeepSeek Harness session the Claude Code auto-memory of the project it works in, loaded the way Claude Code loads it: the `MEMORY.md` index at the first step, topic files on demand.
+Read-only cross-agent memory reader for DeepSeek Harness covering Claude Code, Codex, and Antigravity, with per-source session toggles and on-demand detail loading.
 
-## 它做什么
+## 支持的来源
 
-- 每轮第一步,按 Claude Code 的规则定位项目记忆:`<claudeHome>/projects/<slug>/memory/MEMORY.md`,`<slug>` 是项目绝对路径把所有非字母数字字符换成 `-`。项目优先取 git 仓库根;在 linked worktree 里先试 worktree 自身路径,再按 git 自己的 `commondir` 找主仓库(主仓库用 `--separate-git-dir` 时推不出根,只用 worktree 路径);不在 git 里就用工作目录本身。工作目录按字面路径和真实路径各找一遍,经符号链接进入的仓库也能定位。
-- 索引按 Claude Code 的上限截断:前 200 行或前 25,000 个 UTF-16 code unit(文档写 "25KB",anthropics/claude-code#97453 实测为 code unit,维护者未确认),先到为准。截点回退到最后一个行尾;首行就超限时给该行不劈代理对的前缀。磁盘上最多只读 `3 × maxChars + 1` 字节。
-- 以 `user` 角色、来源 `plugin:claude-memory`(form `snapshot`)的消息进入会话,位置紧跟本轮用户消息之后。它是普通的 `user/message` 会话事件,随日志重放、压缩、续聊;模型可见的内容都能从日志重建。
-- 会话投影 `claudeMemory` 记录本插件最新一条仍在 surface 上的 snapshot 及其摘要,由已提交事件维护、续聊时恢复;surface 替换在 `sourceEventSeqs` 里点名它时清空。摘要相同不注入;索引变了进新 snapshot;展示过后消失或变空进一条撤回 snapshot;注入文本声明"本索引完整替代此前展示过的索引"。size/mtime 没变就复用上次渲染(保留 mtime 的原地改写不会被发现)。读或 stat 失败只记一次警告、不注入、绝不当作撤回。细节见 [snapshot 替代与撤回](.agents/notes/implemented/feature/2026-10-12-snapshot-replacement-and-withdrawal.md)。
-- 开关默认关(`enabledByDefault: false`),没运行过 `/memory on` 的会话不加载索引。Web 斜杠命令 `/memory on|off|status` 与模型选择旁的 Claude Code 记忆 pill 按会话切换:关闭后不再加载或更新索引,续聊保持,已注入索引不删除。
-- 条目文件不预加载。注入文本告诉模型:只在任务相关时用 shell `cat` 读对应文件,不要全读;这些文件由 Claude Code 维护,只读不改。
-- 子代理会话默认不注入(Claude Code 也不给子代理记忆)。会话 header 没有记录工作目录时也不注入,绝不退回到 dsh 进程自己的目录。
+| 来源 | 作用域 | 读取位置 | 截断上限 |
+| --- | --- | --- | --- |
+| `claude` | 当前项目 | `<claudeHome>/projects/<slug>/memory/MEMORY.md`（git 根 → worktree 主仓库 → `cwd`） | 200 行 / 25,000 UTF-16 单位 |
+| `codex` | **全局 · 跨项目** | `<codexHome>/memories_v2/memory_summary.md`（回退 `memories/memory_summary.md`） | 10,000 UTF-8 字节 |
+| `agy` | 项目及全局 | 全局 `{AGENTS,GEMINI}.md`、`config/{AGENTS,GEMINI}.md`、`config/rules/*.md`；工作区 `GEMINI.md`、`.agents/{AGENTS,GEMINI}.md`、`.{agents,agent}/rules/*.md`（跳过 `<dir>/AGENTS.md`） | 单文件 24,000 B；总计 32,000 B |
+
+- **AGY 渐进披露与去重**：`always_on` 与独立文件内联正文；`model_decision` 与 `glob` 输出按需索引行（`glob` 保留匹配条件）；`manual` 与非法 `trigger` 跳过。已内联 `GEMINI.md` 中通过 Markdown 链接覆盖的 `model_decision` 规则不重复列出；`GEMINI.md` 截断或降级时自动补回未覆盖索引。超限时优先将大文件降级为指针。符号链接限制在各自根范围内,不跟随链接读外部文件。
+- **独立快照与撤回**：每个启用来源各自注入一条 `user/message`（`kind: 'plugin:claude-memory'`、`form: 'snapshot'`、`sections[0].name` 为来源 id）,紧跟本轮用户消息之后。去重、更新、错误隔离与撤回互不干扰；截断文案与完整文案分离；读失败或截断前缀全为空白仅警告、不撤回。
+- **按来源开关**：默认全部关闭。命令 `/memory [claude|codex|agy|all] on|off | status`（`/memory on` 仅开 `claude`, `/memory off` 全关）,每次变更写入一条原子 `{ read }` 记录,关闭不删除已展示内容。Web composer 模型选择旁提供 `记忆：关 ▾` / `记忆：n/3 ▾` 多选菜单（标明 Codex 为跨项目）。
+- **只读与边界**：不写任何外部文件、不读 SQLite、不纳入 Skills 与原始聊天日志。子代理默认不注入；无 `header.cwd` 不注入。详见 [多来源设计](.agents/notes/implemented/feature/2026-12-15-multi-source-memory.md)。
 
 ## 安装
 
-在 profile 目录里以 link 方式安装,然后把包名加进 `dsh.profile.bundles`:
+在 profile 目录以 `link:` 安装,并将 `"dsh-claude-memory"` 加入 `package.json` 的 `dsh.profile.bundles`,然后重启 profile:
 
 ```sh
 cd ~/.dsh/profiles/web
 pnpm add link:/path/to/dsh-claude-memory
-# package.json → dsh.profile.bundles 追加 "dsh-claude-memory"
 ```
-
-重启该 profile。验证:新会话的日志里出现 `"kind":"plugin:claude-memory"` 的 `user/message`。
-
-`dsh plugin --profile web add link:…` 等价,但若通过仓库里的 `pnpm dsh` 转发,会继承仓库的 pnpm store 环境而失败;直接在 profile 目录跑 pnpm 即可。
 
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 里按 id `claude-memory` 覆盖:
+在 profile 的 `cordis.patch.yml` 按 id `claude-memory` 覆盖:
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `claudeHome` | `~/.claude` | Claude Code 配置目录,含 `projects/` |
-| `maxLines` | `200` | 注入的索引最多行数 |
-| `maxChars` | `25000` | 注入的索引最多 UTF-16 code unit 数 |
-| `includeSubagents` | `false` | 是否也给子代理会话注入 |
-| `enabledByDefault` | `false` | 没切换过的会话的开关位置;`true` 即始终加载 |
+| `claudeHome` | `~/.claude` | Claude Code 配置目录 |
+| `maxLines` / `maxChars` | `200` / `25000` | Claude 索引上限 |
+| `codexHome` | `~/.codex` | Codex 配置目录 |
+| `codexMaxBytes` | `10000` | Codex 摘要 UTF-8 字节上限 |
+| `agyHome` | `~/.gemini` | Antigravity 配置目录 |
+| `agyMaxFileBytes` / `agyMaxTotalBytes` | `24000` / `32000` | AGY 单文件与总快照字节上限 |
+| `agyIncludeGlobal` | `true` | 是否包含 `agyHome` 下全局规则 |
+| `includeSubagents` | `false` | 是否注入子代理会话 |
+| `readByDefault` | `{ claude: false, codex: false, agy: false }` | 各来源默认开关（兼容旧键 `enabledByDefault`,仅作用于 `claude`） |
 
 ## 升级注意
 
-- 0.2.0 起 `maxBytes` 改名 `maxChars`(字节改为 UTF-16 code unit);旧键会被静默忽略,请改名。
-- 0.3.0 起 `/memory` 需要宿主提供 `appendPluginRecord`;旧版只警告并继续注入。
-- 0.4.0 起开关默认关;保持始终加载要配 `enabledByDefault: true`([升级指南](docs/upgrade-guide/v0.3.0/memory-default-off/guide.md))。
-- 0.5.0 起要求 dsh ≥ 0.2.2-alpha.2(会话投影改用注册句柄读取);更旧的 dsh 继续用 0.4.0。
-- 0.6.0 起要求 dsh ≥ 0.2.3-alpha.4(`appendPluginRecord` 迁至 `@deepseek-ai/dsh-session-store`);更旧的 dsh 继续用 0.5.0。
+- 0.4.0 起默认关（[指南](docs/upgrade-guide/v0.3.0/memory-default-off/guide.md)）；0.5.0 起需 dsh ≥ 0.2.2-alpha.2；0.6.0 起需 dsh ≥ 0.2.3-alpha.4。
+- 0.7.0 起新增 `codex`/`agy` 来源、投影升至 `stateVersion: 3`、wire view 改为 `{ sources }`（[指南](docs/upgrade-guide/v0.6.0/multi-source-memory/guide.md)）。
 
 ## 开发
 
 ```sh
-ln -s ~/.dsh/profiles/node_modules node_modules   # 解析 peer 依赖
-npm test                                           # node --test
+npm test   # node --test（需本地 node_modules 解析 peer 依赖）
+node .agents/skills/dsh-gate-every-rule/scripts/run-gates.ts
 ```
-
-`src/locate.js` 只依赖 `node:fs`(定位、有界读取、截断、渲染),`src/index.js` 做投影注册、挂载与注入;测试用假的 Cordis 上下文(含会按宿主语义折叠事件的假投影注册表)驱动监听器,不需要启动 dsh。

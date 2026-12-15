@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync, chmodSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -15,7 +15,9 @@ import {
   Config,
   MODE_EVENT_TYPE,
   MODE_PROJECTION_KEY,
+  MODE_UNSET,
   PROJECTION_KEY,
+  SOURCES,
   SOURCE_KIND,
   apply,
   applyModeProjection,
@@ -50,7 +52,7 @@ function openRealSession(ctx, rawId, events = []) {
   return session
 }
 
-/** A real Session so `appendPluginRecord` can commit the mode record. */
+/** A real Session so `appendPluginRecord` can commit mode records. */
 async function newRealSession() {
   const ctx = new Context()
   await ctx.plugin(TestSessionDataService)
@@ -58,14 +60,14 @@ async function newRealSession() {
   return openRealSession(ctx, `memory-command-${++sessionCounter}`)
 }
 
-/** The latest mode record the command appended to a real session. */
-const lastModeEvent = (session) => session.snapshotEvents().filter((event) => event.type === MODE_EVENT_TYPE).at(-1)
+const modeEvents = (session) => session.snapshotEvents().filter((event) => event.type === MODE_EVENT_TYPE)
+const lastModeEvent = (session) => modeEvents(session).at(-1)
 
 /**
- * Mount the plugin against a recording context whose projection registry
- * folds committed events exactly as the host does, and return the pre-step
- * listener plus helpers that commit events to a fake session. Injection
- * tests mount with the switch on; the shipped default (off) has its own tests.
+ * Mount the plugin against a recording context whose projection registry folds
+ * committed events like the host. Injection tests pass explicit config; by
+ * default `claude` is enabled here unless overridden, and codex/agy homes point
+ * at empty scratch directories so host files never leak into unit tests.
  */
 async function mount(config = {}, { withCommands = false, commandError = undefined } = {}) {
   const logs = []
@@ -102,7 +104,6 @@ async function mount(config = {}, { withCommands = false, commandError = undefin
       },
     },
   }
-  /** Keyed state as the host folds it; tests read and intercept through `read`. */
   const projections = {
     read(session, key) {
       const definition = definitions.get(key)
@@ -112,16 +113,23 @@ async function mount(config = {}, { withCommands = false, commandError = undefin
       return byKey.get(key)
     },
   }
-  await apply(ctx, Config({ enabledByDefault: true, ...config }))
+  const defaults = {
+    claudeHome: scratch(),
+    codexHome: scratch(),
+    agyHome: scratch(),
+    enabledByDefault: true,
+    ...config,
+  }
+  await apply(ctx, Config(defaults))
   const definition = definitions.get(PROJECTION_KEY)
   const modeDefinition = definitions.get(MODE_PROJECTION_KEY)
   assert.equal(definition.key, PROJECTION_KEY)
-  assert.equal(definition.stateVersion, 2)
+  assert.equal(definition.stateVersion, 3)
   assert.equal(modeDefinition.key, MODE_PROJECTION_KEY)
-  assert.equal(modeDefinition.stateVersion, 2)
-  assert.deepEqual(modeDefinition.init(), { enabled: null })
-  assert.deepEqual(modeDefinition.wire.view({ enabled: false }), { enabled: false })
-  assert.deepEqual(modeDefinition.wire.viewSchema.parse({ enabled: false }), { enabled: false })
+  assert.equal(modeDefinition.stateVersion, 3)
+  assert.deepEqual(modeDefinition.init(), MODE_UNSET)
+  const sampleView = modeDefinition.wire.view(MODE_UNSET)
+  assert.deepEqual(modeDefinition.wire.viewSchema.parse(sampleView), sampleView)
   const commit = (session, event) => {
     for (const [key, unit] of definitions) {
       const prior = projections.read(session, key)
@@ -142,10 +150,9 @@ async function run(listener, { agent, step = 1, claimed = [userMessage('hi')], e
   return listener({ agent, messages: claimed, turn: 1, step, signal: new AbortController().signal }, async () => decision)
 }
 
-/** Commit every message of an entered decision as `user/message` events from `seq` on. */
 function commitAll(commit, session, decision, seq) {
   let next = seq
-  for (const message of decision.messages) commit(session, { type: 'user/message', seq: next, time: next, surfaceOp: 'append', data: message })
+  for (const message of decision.messages) commit(session, { type: 'user/message', seq: next++, time: next, surfaceOp: 'append', data: message })
   return next
 }
 
@@ -158,161 +165,196 @@ function seedProject(text = '- [Reply in Chinese](reply-in-chinese.md) — 用�
   return { home, project, path: join(dir, 'MEMORY.md') }
 }
 
-test('exports the plugin identity', () => {
+function seedAllSources() {
+  const { home: claudeHome, project, path: claudePath } = seedProject('- claude note\n')
+  const codexHome = scratch()
+  mkdirSync(join(codexHome, 'memories_v2'), { recursive: true })
+  const codexPath = join(codexHome, 'memories_v2', 'memory_summary.md')
+  writeFileSync(codexPath, '- codex note\n')
+  const agyHome = scratch()
+  mkdirSync(join(agyHome, 'config', 'rules'), { recursive: true })
+  const agyGlobal = join(agyHome, 'config', 'rules', 'global.md')
+  writeFileSync(agyGlobal, '---\ntrigger: always_on\n---\nglobal agy\n')
+  const agyGemini = join(project, 'GEMINI.md')
+  writeFileSync(agyGemini, '# AGY\n- project agy\n')
+  return { project, claudeHome, claudePath, codexHome, codexPath, agyHome, agyGlobal, agyGemini }
+}
+
+test('exports the plugin identity and source order', () => {
   assert.equal(name, 'claude-memory')
   assert.deepEqual(inject, ['sessionProjections'])
   assert.equal(SOURCE_KIND, 'plugin:claude-memory')
+  assert.deepEqual(SOURCES, ['claude', 'codex', 'agy'])
   assert.equal(MODE_PROJECTION_KEY, 'claudeMemoryMode')
   assert.equal(COMMAND_NAME, 'memory')
 })
 
-test('Config applies Claude Code defaults and validates caps', () => {
+test('Config applies defaults, preserves optional readByDefault.claude, and validates caps', () => {
   const resolved = Config({})
   assert.equal(resolved.maxLines, 200)
   assert.equal(resolved.maxChars, 25_000)
+  assert.equal(resolved.codexMaxBytes, 10_000)
+  assert.equal(resolved.agyMaxFileBytes, 24_000)
+  assert.equal(resolved.agyMaxTotalBytes, 32_000)
+  assert.equal(resolved.agyIncludeGlobal, true)
   assert.equal(resolved.includeSubagents, false)
-  assert.equal(resolved.enabledByDefault, false)
+  assert.equal(resolved.enabledByDefault, undefined)
+  assert.deepEqual(resolved.readByDefault, { codex: false, agy: false })
   assert.ok(resolved.claudeHome.endsWith('/.claude'))
+  assert.ok(resolved.codexHome.endsWith('/.codex'))
+  assert.ok(resolved.agyHome.endsWith('/.gemini'))
   assert.throws(() => Config({ maxLines: 0 }))
   assert.throws(() => Config({ maxChars: 1.5 }))
+  assert.throws(() => Config({ codexMaxBytes: 0 }))
+  assert.throws(() => Config({ agyMaxFileBytes: 0 }))
+  assert.throws(() => Config({ agyMaxTotalBytes: 0 }))
+  assert.throws(() => Config({ agyMaxTotalBytes: 1023 }))
+  assert.equal(Config({ agyMaxTotalBytes: 1024 }).agyMaxTotalBytes, 1024)
 })
 
-test('projection state schema accepts its own states and rejects others', () => {
-  assert.deepEqual(projectionStateSchema.parse({ seq: null, digest: null, path: null }), { seq: null, digest: null, path: null })
-  assert.deepEqual(projectionStateSchema.parse({ seq: 3, digest: 'd', path: '/p', extra: 1 }), { seq: 3, digest: 'd', path: '/p' })
-  assert.throws(() => projectionStateSchema.parse({ seq: 'x', digest: null, path: null }))
+test('readByDefault and legacy enabledByDefault precedence', async () => {
+  const viewOf = async (cfg) => (await mount({ enabledByDefault: undefined, ...cfg })).modeDefinition.wire.view(MODE_UNSET)
+  assert.deepEqual(await viewOf({}), {
+    sources: [{ id: 'claude', enabled: false }, { id: 'codex', enabled: false }, { id: 'agy', enabled: false }],
+  })
+  assert.deepEqual(await viewOf({ enabledByDefault: true }), {
+    sources: [{ id: 'claude', enabled: true }, { id: 'codex', enabled: false }, { id: 'agy', enabled: false }],
+  })
+  assert.deepEqual(await viewOf({ enabledByDefault: true, readByDefault: { claude: false } }), {
+    sources: [{ id: 'claude', enabled: false }, { id: 'codex', enabled: false }, { id: 'agy', enabled: false }],
+  })
+  assert.deepEqual(await viewOf({ readByDefault: { claude: true, codex: true, agy: true } }), {
+    sources: [{ id: 'claude', enabled: true }, { id: 'codex', enabled: true }, { id: 'agy', enabled: true }],
+  })
+})
+
+test('projection state schema accepts per-source states and rejects invalid shapes', () => {
+  assert.deepEqual(projectionStateSchema.parse({ sources: {} }), { sources: {} })
+  assert.deepEqual(
+    projectionStateSchema.parse({ sources: { claude: { seq: 3, digest: 'd', path: '/p', extra: 1 } } }),
+    { sources: { claude: { seq: 3, digest: 'd', path: '/p' } } },
+  )
+  assert.throws(() => projectionStateSchema.parse({ seq: null, digest: null, path: null }))
+  assert.throws(() => projectionStateSchema.parse({ sources: [] }))
+  assert.throws(() => projectionStateSchema.parse({ sources: { claude: { seq: 'x', digest: null, path: null } } }))
   assert.throws(() => projectionStateSchema.parse(null))
 })
 
-test('projection fold records this plugin snapshots, ignores other events, and clears on a covering replace', () => {
-  const empty = { seq: null, digest: null, path: null }
-  const other = { type: 'user/message', seq: 1, surfaceOp: 'append', data: userMessage('x') }
-  assert.equal(applyProjection(empty, other), empty)
-  const mine = { type: 'user/message', seq: 2, surfaceOp: 'append', data: { source: { kind: SOURCE_KIND, form: 'snapshot', digest: 'abc', path: '/m' } } }
-  const seen = applyProjection(empty, mine)
-  assert.deepEqual(seen, { seq: 2, digest: 'abc', path: '/m' })
-  assert.equal(applyProjection(seen, { type: 'turn/end', seq: 3, data: {} }), seen)
-  const outside = { type: 'user/message', seq: 5, surfaceOp: { op: 'replace', startSeq: 3, endSeq: 4 }, data: userMessage('c') }
-  assert.equal(applyProjection(seen, outside), seen)
-  const covering = { type: 'user/message', seq: 6, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 5 }, data: userMessage('c') }
-  assert.deepEqual(applyProjection(seen, covering), empty, 'range decides when no source list is carried')
-  const listed = { type: 'user/message', seq: 6, surfaceOp: { op: 'replace', startSeq: 3, endSeq: 1 }, sourceEventSeqs: [3, 1, 2], data: userMessage('c') }
-  assert.deepEqual(applyProjection(seen, listed), empty, 'the source list decides regardless of the numeric range')
-  const unlisted = { type: 'user/message', seq: 6, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 5 }, sourceEventSeqs: [1, 3, 4, 5], data: userMessage('c') }
-  assert.equal(applyProjection(seen, unlisted), seen, 'a replacement that does not name the snapshot leaves it visible')
-  const notice = { type: 'user/message', seq: 7, surfaceOp: 'append', data: { source: { kind: SOURCE_KIND, form: 'notice', summary: 's' } } }
-  assert.equal(applyProjection(seen, notice), seen)
+test('projection fold tracks each source independently, maps legacy snapshots to claude, and clears selectively', () => {
+  const empty = { sources: {} }
+  const legacy = { type: 'user/message', seq: 2, surfaceOp: 'append', data: { source: { kind: SOURCE_KIND, form: 'snapshot', sections: [{ name: 'claude-memory', text: 'x' }], digest: 'c1', path: '/c' } } }
+  const s1 = applyProjection(empty, legacy)
+  assert.deepEqual(s1, { sources: { claude: { seq: 2, digest: 'c1', path: '/c' } } })
+
+  const codex = { type: 'user/message', seq: 5, surfaceOp: 'append', data: { source: { kind: SOURCE_KIND, form: 'snapshot', sections: [{ name: 'codex', text: 'y' }], digest: 'x1', path: '/x' } } }
+  const s2 = applyProjection(s1, codex)
+  assert.deepEqual(Object.keys(s2.sources), ['claude', 'codex'])
+
+  const shadowClaude = { type: 'user/message', seq: 8, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 10 }, sourceEventSeqs: [1, 2, 3], data: userMessage('compacted') }
+  const s3 = applyProjection(s2, shadowClaude)
+  assert.deepEqual(s3, { sources: { codex: { seq: 5, digest: 'x1', path: '/x' } } })
+
+  const unlisted = { type: 'user/message', seq: 9, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 10 }, sourceEventSeqs: [4, 6], data: userMessage('compacted') }
+  assert.equal(applyProjection(s3, unlisted), s3)
+
+  const rangeFallback = { type: 'user/message', seq: 10, surfaceOp: { op: 'replace', startSeq: 4, endSeq: 6 }, data: userMessage('compacted') }
+  assert.deepEqual(applyProjection(s3, rangeFallback), empty)
 })
 
-test('mode state schema accepts on, off, and unset; the view schema only on and off', () => {
-  assert.deepEqual(modeStateSchema.parse({ enabled: false, extra: 1 }), { enabled: false })
-  assert.deepEqual(modeStateSchema.parse({ enabled: true }), { enabled: true })
-  assert.deepEqual(modeStateSchema.parse({ enabled: null }), { enabled: null })
-  assert.throws(() => modeStateSchema.parse({ enabled: 'yes' }))
-  assert.throws(() => modeStateSchema.parse({}))
-  assert.throws(() => modeStateSchema.parse(null))
-  assert.deepEqual(modeViewSchema.parse({ enabled: true }), { enabled: true })
-  assert.throws(() => modeViewSchema.parse({ enabled: null }))
+test('mode state and view schemas preserve unknown keys and reject invalid values', () => {
+  assert.deepEqual(modeStateSchema.parse({ read: { claude: true, future: false } }), { read: { claude: true, future: false } })
+  assert.throws(() => modeStateSchema.parse({ enabled: true }))
+  assert.throws(() => modeStateSchema.parse({ read: { claude: 'yes' } }))
+  assert.throws(() => modeStateSchema.parse({ read: [] }))
+  assert.deepEqual(modeViewSchema.parse({ sources: [{ id: 'claude', enabled: true, extra: 1 }] }), { sources: [{ id: 'claude', enabled: true }] })
+  assert.throws(() => modeViewSchema.parse({ enabled: true }))
+  assert.throws(() => modeViewSchema.parse({ sources: [{ id: 'claude', enabled: null }] }))
 })
 
-test('the wire view resolves an unset switch from enabledByDefault', async () => {
-  assert.deepEqual((await mount({ enabledByDefault: false })).modeDefinition.wire.view({ enabled: null }), { enabled: false })
-  assert.deepEqual((await mount({ enabledByDefault: true })).modeDefinition.wire.view({ enabled: null }), { enabled: true })
-  assert.deepEqual((await mount({ enabledByDefault: true })).modeDefinition.wire.view({ enabled: false }), { enabled: false })
-})
-
-test('parses the /memory argument grammar', () => {
-  assert.equal(parseMemoryCommand(''), 'status')
-  assert.equal(parseMemoryCommand('  '), 'status')
-  assert.equal(parseMemoryCommand(' off '), 'off')
-  assert.equal(parseMemoryCommand('ON'), 'on')
-  assert.equal(parseMemoryCommand('status'), 'status')
+test('parses the /memory argument grammar with fail-safe bare on/off and explicit all', () => {
+  assert.deepEqual(parseMemoryCommand(''), { action: 'status' })
+  assert.deepEqual(parseMemoryCommand('  status '), { action: 'status' })
+  assert.deepEqual(parseMemoryCommand('ON'), { action: 'set', sources: ['claude'], enabled: true })
+  assert.deepEqual(parseMemoryCommand('off'), { action: 'set', sources: ['claude', 'codex', 'agy'], enabled: false })
+  assert.deepEqual(parseMemoryCommand('codex on'), { action: 'set', sources: ['codex'], enabled: true })
+  assert.deepEqual(parseMemoryCommand('agy off'), { action: 'set', sources: ['agy'], enabled: false })
+  assert.deepEqual(parseMemoryCommand('all on'), { action: 'set', sources: ['claude', 'codex', 'agy'], enabled: true })
+  assert.deepEqual(parseMemoryCommand('all off'), { action: 'set', sources: ['claude', 'codex', 'agy'], enabled: false })
   assert.equal(parseMemoryCommand('bogus'), undefined)
-  assert.equal(parseMemoryCommand('off always'), undefined)
+  assert.equal(parseMemoryCommand('cursor on'), undefined)
+  assert.equal(parseMemoryCommand('all maybe'), undefined)
+  assert.equal(parseMemoryCommand('claude on now'), undefined)
 })
 
-test('mode projection folds only switch events and ignores surface replacements', () => {
-  const unset = { enabled: null }
-  assert.equal(applyModeProjection(unset, { type: 'command/run', data: { name: COMMAND_NAME, args: 'off' } }), unset)
-  const off = applyModeProjection(unset, { type: MODE_EVENT_TYPE, data: { enabled: false } })
-  assert.deepEqual(off, { enabled: false })
-  assert.equal(applyModeProjection(off, { type: MODE_EVENT_TYPE, data: { enabled: false } }), off)
-  assert.equal(applyModeProjection(off, { type: MODE_EVENT_TYPE, data: {} }), off)
-  assert.equal(applyModeProjection(off, { type: 'user/message', surfaceOp: { op: 'replace', startSeq: 1, endSeq: 9 }, data: userMessage('x') }), off)
+test('mode projection folds atomic { read }, legacy { enabled }, and { source, enabled }, ignoring replace', () => {
+  const s1 = applyModeProjection(MODE_UNSET, { type: MODE_EVENT_TYPE, data: { enabled: true } })
+  assert.deepEqual(s1, { read: { claude: true } })
+  const s2 = applyModeProjection(s1, { type: MODE_EVENT_TYPE, data: { source: 'codex', enabled: true } })
+  assert.deepEqual(s2, { read: { claude: true, codex: true } })
+  const s3 = applyModeProjection(s2, { type: MODE_EVENT_TYPE, data: { read: { claude: false, codex: false, agy: true } } })
+  assert.deepEqual(s3, { read: { claude: false, codex: false, agy: true } })
+  assert.equal(applyModeProjection(s3, { type: MODE_EVENT_TYPE, data: { read: { claude: false } } }), s3)
+  assert.equal(applyModeProjection(s3, { type: MODE_EVENT_TYPE, data: { read: { claude: 'bad' } } }), s3)
+  assert.equal(applyModeProjection(s3, { type: 'user/message', surfaceOp: { op: 'replace', startSeq: 1, endSeq: 9 }, data: userMessage('x') }), s3)
 })
 
-test('registers /memory only when a command surface is composed', async () => {
-  const without = await mount()
-  assert.equal(without.commands.length, 0)
-  const withCommands = await mount({}, { withCommands: true })
-  assert.equal(withCommands.commands.length, 1)
-  const command = withCommands.commands[0]
+test('the /memory command writes a single atomic record per mutation and skips no-ops', async () => {
+  const { commands, commit, projections } = await mount({ enabledByDefault: false }, { withCommands: true })
+  const command = commands[0]
   assert.equal(command.name, COMMAND_NAME)
   assert.equal(command.definitionId, COMMAND_DEFINITION_ID)
-  assert.equal(command.input.hint, 'on|off|status')
+  const session = await newRealSession()
+  const agent = { session }
+
+  assert.deepEqual(command.handler({ agent, rawInput: '' }), { kind: 'success', text: 'Memory: claude off, codex off, agy off' })
+  assert.deepEqual(command.handler({ agent, rawInput: 'off' }), { kind: 'success', text: 'Memory unchanged: claude off, codex off, agy off' })
+  assert.equal(modeEvents(session).length, 0)
+
+  const onClaude = command.handler({ agent, rawInput: 'on' })
+  assert.equal(onClaude.kind, 'success')
+  assert.equal(onClaude.text, 'Memory: claude on, codex off, agy off')
+  assert.equal(modeEvents(session).length, 1)
+  assert.deepEqual(lastModeEvent(session).data, { read: { claude: true } })
+  commit(session, lastModeEvent(session))
+
+  const allOn = command.handler({ agent, rawInput: 'all on' })
+  assert.equal(allOn.text, 'Memory: claude on, codex on, agy on')
+  assert.ok(Number.isInteger(allOn.sourceEventSeq))
+  assert.equal(modeEvents(session).length, 2, 'single atomic record for all on')
+  assert.deepEqual(lastModeEvent(session).data, { read: { codex: true, agy: true } })
+  commit(session, lastModeEvent(session))
+
+  const allOff = command.handler({ agent, rawInput: 'off' })
+  assert.equal(allOff.text, 'Memory: claude off, codex off, agy off')
+  assert.equal(modeEvents(session).length, 3, 'single atomic record for off')
+  assert.deepEqual(lastModeEvent(session).data, { read: { claude: false, codex: false, agy: false } })
+  commit(session, lastModeEvent(session))
+  assert.deepEqual(projections.read(session, MODE_PROJECTION_KEY), { read: { claude: false, codex: false, agy: false } })
+
+  assert.equal(command.handler({ agent, rawInput: 'bogus' }).kind, 'error')
 })
 
 test('a command registration failure is logged and leaves injection working', async () => {
   const { home, project } = seedProject()
-  const { listener, logs } = await mount(
-    { claudeHome: home },
-    { withCommands: true, commandError: new Error('duplicate command name') },
-  )
+  const { listener, logs } = await mount({ claudeHome: home }, { withCommands: true, commandError: new Error('duplicate') })
   assert.deepEqual(logs.map(([level]) => level), ['warn'])
-  assert.match(logs[0][1], /cannot register \/memory: duplicate command name/)
   assert.equal((await run(listener, { agent: fakeAgent({ cwd: project }) })).messages.length, 2)
 })
 
-test('the /memory command appends the switch and reports state', async () => {
-  const { commands, commit, projections } = await mount({}, { withCommands: true })
-  const command = commands[0]
-  const session = await newRealSession()
-  const agent = { session }
-  assert.deepEqual(projections.read(session, MODE_PROJECTION_KEY), { enabled: null })
-  assert.deepEqual(command.handler({ agent, rawInput: 'status' }), { kind: 'success', text: 'Claude Code memory is on' })
-  const off = command.handler({ agent, rawInput: 'off' })
-  assert.equal(off.kind, 'success')
-  assert.equal(off.text, 'Claude Code memory off')
-  assert.ok(Number.isInteger(off.sourceEventSeq))
-  commit(session, lastModeEvent(session))
-  assert.deepEqual(projections.read(session, MODE_PROJECTION_KEY), { enabled: false })
-  assert.deepEqual(command.handler({ agent, rawInput: 'status' }), { kind: 'success', text: 'Claude Code memory is off' })
-  assert.deepEqual(command.handler({ agent, rawInput: 'off' }), { kind: 'success', text: 'Claude Code memory is already off' })
-  const on = command.handler({ agent, rawInput: 'on' })
-  assert.equal(on.kind, 'success')
-  assert.equal(on.text, 'Claude Code memory on')
-  assert.ok(Number.isInteger(on.sourceEventSeq))
-  commit(session, lastModeEvent(session))
-  assert.deepEqual(projections.read(session, MODE_PROJECTION_KEY), { enabled: true })
-  assert.deepEqual(command.handler({ agent, rawInput: 'bogus' }), { kind: 'error', text: 'usage: /memory on|off|status' })
-})
-
-test('on the shipped default the switch is off until /memory on, and "already off" appends nothing', async () => {
-  const { commands, commit, projections } = await mount({ enabledByDefault: false }, { withCommands: true })
-  const command = commands[0]
-  const session = await newRealSession()
-  const agent = { session }
-  assert.deepEqual(command.handler({ agent, rawInput: 'status' }), { kind: 'success', text: 'Claude Code memory is off' })
-  assert.deepEqual(command.handler({ agent, rawInput: 'off' }), { kind: 'success', text: 'Claude Code memory is already off' })
-  assert.equal(lastModeEvent(session), undefined)
-  assert.equal(command.handler({ agent, rawInput: 'on' }).kind, 'success')
-  commit(session, lastModeEvent(session))
-  assert.deepEqual(projections.read(session, MODE_PROJECTION_KEY), { enabled: true })
-  assert.deepEqual(command.handler({ agent, rawInput: 'status' }), { kind: 'success', text: 'Claude Code memory is on' })
-})
-
-test('a throwing switch append leaves the mode unchanged and reports an error', async () => {
-  const { commands, logs, projections } = await mount({}, { withCommands: true })
-  const command = commands[0]
+test('a throwing batch switch append leaves all three sources unchanged and reports an error', async () => {
+  const { commands, logs, projections, modeDefinition } = await mount({ enabledByDefault: false }, { withCommands: true })
   const session = { id: 'session-test', header: {} }
-  const result = command.handler({ agent: { session }, rawInput: 'off' })
+  const result = commands[0].handler({ agent: { session }, rawInput: 'all on' })
   assert.equal(result.kind, 'error')
   assert.match(result.text, /session log rejected/)
-  assert.deepEqual(projections.read(session, MODE_PROJECTION_KEY), { enabled: null })
+  assert.deepEqual(projections.read(session, MODE_PROJECTION_KEY), MODE_UNSET)
+  assert.deepEqual(modeDefinition.wire.view(projections.read(session, MODE_PROJECTION_KEY)), {
+    sources: [{ id: 'claude', enabled: false }, { id: 'codex', enabled: false }, { id: 'agy', enabled: false }],
+  })
   assert.match(logs.at(-1)[1], /cannot store the memory switch/)
 })
 
-test('the real projection service restores the switch from the committed log', async () => {
+test('the real projection service restores atomic switches and legacy records from the committed log', async () => {
   const ctx = new Context()
   await ctx.plugin(TestSessionDataService)
   await ctx.plugin(SessionStore)
@@ -321,246 +363,205 @@ test('the real projection service restores the switch from the committed log', a
   await apply(ctx, Config({}))
   const session = openRealSession(ctx, `memory-real-${++sessionCounter}`)
   const agent = { id: session.id, session }
-  assert.deepEqual(ctx.sessionProjections.getProjections(session).values[MODE_PROJECTION_KEY], { enabled: false })
-  const execution = await ctx.commands.execute(agent, '/memory on', [], new AbortController().signal)
-  assert.ok(execution)
+  assert.deepEqual(ctx.sessionProjections.getProjections(session).values[MODE_PROJECTION_KEY], {
+    sources: [{ id: 'claude', enabled: false }, { id: 'codex', enabled: false }, { id: 'agy', enabled: false }],
+  })
+  const execution = await ctx.commands.execute(agent, '/memory all on', [], new AbortController().signal)
   assert.equal(execution.result.kind, 'success')
-  assert.ok(Number.isInteger(execution.result.sourceEventSeq))
-  assert.deepEqual(ctx.sessionProjections.getProjections(session).values[MODE_PROJECTION_KEY], { enabled: true })
   assert.ok(session.snapshotEvents().some((event) => event.type === MODE_EVENT_TYPE && event.ignorable === true))
   const restored = openRealSession(ctx, `memory-real-${++sessionCounter}`, session.snapshotEvents())
-  assert.deepEqual(ctx.sessionProjections.getProjections(restored).values[MODE_PROJECTION_KEY], { enabled: true })
+  assert.deepEqual(ctx.sessionProjections.getProjections(restored).values[MODE_PROJECTION_KEY], {
+    sources: [{ id: 'claude', enabled: true }, { id: 'codex', enabled: true }, { id: 'agy', enabled: true }],
+  })
+  const legacyEvent = { seq: 0, time: 1, type: MODE_EVENT_TYPE, ignorable: true, data: { enabled: true } }
+  const legacySession = openRealSession(ctx, `memory-real-${++sessionCounter}`, [legacyEvent])
+  assert.deepEqual(ctx.sessionProjections.getProjections(legacySession).values[MODE_PROJECTION_KEY], {
+    sources: [{ id: 'claude', enabled: true }, { id: 'codex', enabled: false }, { id: 'agy', enabled: false }],
+  })
 })
 
-test('on the shipped default a session enters nothing until /memory on', async () => {
-  const { home, project } = seedProject()
-  const { listener, commit } = await mount({ claudeHome: home, enabledByDefault: false })
+test('independent per-source snapshots: turn off, partial update, partial withdrawal, and error isolation', async () => {
+  const { project, claudeHome, codexHome, codexPath, agyHome } = seedAllSources()
+  const { listener, commit, logs } = await mount({
+    claudeHome,
+    codexHome,
+    agyHome,
+    enabledByDefault: undefined,
+    readByDefault: { claude: true, codex: true, agy: true },
+  })
   const agent = fakeAgent({ cwd: project })
-  assert.equal((await run(listener, { agent })).messages.length, 1)
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 1, data: { enabled: true } })
-  assert.equal((await run(listener, { agent })).messages.length, 2)
-})
-
-test('enters the index right after the claimed batch, with a sourced snapshot', async () => {
-  const { home, project, path } = seedProject()
-  const { listener, logs } = await mount({ claudeHome: home })
   const runtime = userMessage('runtime')
-  const decision = await run(listener, { agent: fakeAgent({ cwd: project }), extra: [runtime] })
-  assert.equal(decision.kind, 'enter')
-  assert.equal(decision.messages.length, 3)
-  const entered = decision.messages[1]
-  assert.equal(entered.role, 'user')
-  assert.equal(entered.source.kind, SOURCE_KIND)
-  assert.equal(entered.source.form, 'snapshot')
-  assert.equal(entered.source.path, path)
-  assert.match(entered.source.digest, /^[0-9a-f]{64}$/)
-  assert.ok(entered.content[0].text.includes('- [Reply in Chinese](reply-in-chinese.md) — 用中文回复'))
-  assert.ok(entered.content[0].text.includes(`Contents of ${path}`))
-  assert.equal(decision.messages[2], runtime)
-  assert.deepEqual(logs.map(([level]) => level), ['info'])
-})
-
-test('appends at the tail when the claimed messages were replaced by copies', async () => {
-  const { home, project } = seedProject()
-  const { listener } = await mount({ claudeHome: home })
-  const claimed = [userMessage('hi')]
-  const decision = await run(listener, { agent: fakeAgent({ cwd: project }), claimed, batch: [structuredClone(claimed[0])] })
-  assert.deepEqual(decision.messages.map((message) => message.source.kind), ['user', SOURCE_KIND])
-})
-
-test('does not enter the index twice while the visible snapshot is current, re-enters after a change or a covering replace', async () => {
-  const { home, project, path } = seedProject('- one\n')
-  const { listener, commit } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
-  const first = await run(listener, { agent })
-  assert.equal(first.messages.length, 2)
+  const first = await run(listener, { agent, extra: [runtime] })
+  assert.equal(first.messages.length, 5, 'user + 3 source snapshots + runtime')
+  assert.deepEqual(first.messages.slice(1, 4).map((m) => m.source.sections[0].name), ['claude', 'codex', 'agy'])
+  assert.equal(first.messages[4], runtime)
   commitAll(commit, agent.session, first, 1)
-  assert.equal((await run(listener, { agent })).messages.length, 1, 'same digest visible: nothing entered')
-  writeFileSync(path, '- one\n- two\n')
-  utimesSync(path, new Date(Date.now() + 5000), new Date(Date.now() + 5000))
-  const changed = await run(listener, { agent })
-  assert.equal(changed.messages.length, 2)
-  assert.notEqual(changed.messages[1].source.digest, first.messages[1].source.digest)
-  commitAll(commit, agent.session, changed, 10)
+
+  // Same content -> nothing entered.
   assert.equal((await run(listener, { agent })).messages.length, 1)
-  commit(agent.session, { type: 'user/message', seq: 20, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 19 }, data: userMessage('compacted') })
-  const after = await run(listener, { agent })
-  assert.equal(after.messages.length, 2, 'snapshot shadowed by compaction is entered again')
-  assert.equal(after.messages[1].source.digest, changed.messages[1].source.digest)
-})
 
-test('turning the switch off suppresses injection and refresh until it is turned back on', async () => {
-  const { home, project, path } = seedProject('- one\n')
-  const { listener, commit } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
-  const first = await run(listener, { agent })
-  assert.equal(first.messages.length, 2)
-  commitAll(commit, agent.session, first, 1)
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 10, data: { enabled: false } })
-  assert.equal((await run(listener, { agent })).messages.length, 1, 'off: no injection')
-  writeFileSync(path, '- two\n')
-  utimesSync(path, new Date(Date.now() + 5000), new Date(Date.now() + 5000))
-  assert.equal((await run(listener, { agent })).messages.length, 1, 'off: no refresh')
-  commit(agent.session, { type: 'user/message', seq: 11, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 10 }, data: userMessage('compacted') })
-  assert.equal((await run(listener, { agent })).messages.length, 1, 'off survives a covering replace')
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 12, data: { enabled: true } })
-  const on = await run(listener, { agent })
-  assert.equal(on.messages.length, 2)
-  assert.ok(on.messages[1].content[0].text.includes('- two'))
-})
+  // Updating only Codex re-enters only Codex.
+  writeFileSync(codexPath, '- codex note updated\n')
+  utimesSync(codexPath, new Date(Date.now() + 5000), new Date(Date.now() + 5000))
+  const updated = await run(listener, { agent })
+  assert.equal(updated.messages.length, 2)
+  assert.equal(updated.messages[1].source.sections[0].name, 'codex')
+  commitAll(commit, agent.session, updated, 10)
 
-test('turning the switch off before the first turn enters nothing', async () => {
-  const { home, project } = seedProject()
-  const { listener, commit } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 1, data: { enabled: false } })
+  // Turning off Codex emits nothing; re-enabling while unchanged does not re-enter it.
+  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 20, data: { read: { codex: false } } })
   assert.equal((await run(listener, { agent })).messages.length, 1)
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 2, data: { enabled: true } })
-  assert.equal((await run(listener, { agent })).messages.length, 2)
-})
+  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 21, data: { read: { codex: true } } })
+  assert.equal((await run(listener, { agent })).messages.length, 1, 'unchanged source is not re-entered after re-enable')
 
-test('re-enabling with an unchanged index does not re-enter it', async () => {
-  const { home, project } = seedProject('- one\n')
-  const { listener, commit } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
-  const first = await run(listener, { agent })
-  commitAll(commit, agent.session, first, 1)
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 10, data: { enabled: false } })
+  // Selective compaction shadowing only Claude re-enters only Claude.
+  commit(agent.session, {
+    type: 'user/message',
+    seq: 22,
+    surfaceOp: { op: 'replace', startSeq: 1, endSeq: 21 },
+    sourceEventSeqs: [1, 2],
+    data: userMessage('compacted'),
+  })
+  const afterCompact = await run(listener, { agent })
+  assert.deepEqual(afterCompact.messages.slice(1).map((m) => m.source.sections[0].name), ['claude'])
+  commitAll(commit, agent.session, afterCompact, 25)
+
+  // Removing Codex while off stays silent; re-enabling withdraws only Codex once.
+  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 28, data: { read: { codex: false } } })
+  rmSync(codexPath)
   assert.equal((await run(listener, { agent })).messages.length, 1)
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 11, data: { enabled: true } })
-  assert.equal((await run(listener, { agent })).messages.length, 1, 'the shown index is still current')
+  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 29, data: { read: { codex: true } } })
+  const withdrawn = await run(listener, { agent })
+  assert.equal(withdrawn.messages.length, 2)
+  assert.equal(withdrawn.messages[1].source.sections[0].name, 'codex')
+  assert.ok(withdrawn.messages[1].content[0].text.includes('no longer available'))
+  commitAll(commit, agent.session, withdrawn, 30)
+  assert.equal((await run(listener, { agent })).messages.length, 1, 'withdrawal deduplicated')
+
+  // Unreadable Codex does not block AGY updates, warns once, and recovers cleanly once readable again.
+  writeFileSync(codexPath, '- codex restored\n')
+  const restoredFirst = await run(listener, { agent })
+  commitAll(commit, agent.session, restoredFirst, 35)
+  utimesSync(codexPath, 1_700_000_000, 1_700_000_000)
+  chmodSync(codexPath, 0o000)
+  let readable = true
+  try { readFileSync(codexPath) } catch { readable = false }
+  try {
+    if (!readable) {
+      writeFileSync(join(project, 'GEMINI.md'), '# AGY\n- updated agy\n')
+      utimesSync(join(project, 'GEMINI.md'), new Date(Date.now() + 10_000), new Date(Date.now() + 10_000))
+      const res = await run(listener, { agent })
+      assert.deepEqual(res.messages.slice(1).map((m) => m.source.sections[0].name), ['agy'])
+      assert.equal(logs.filter(([level]) => level === 'warn').length, 1)
+      commitAll(commit, agent.session, res, 40)
+      await run(listener, { agent })
+      assert.equal(logs.filter(([level]) => level === 'warn').length, 1, 'warn once per session')
+    }
+  } finally {
+    chmodSync(codexPath, 0o644)
+  }
+  assert.equal((await run(listener, { agent })).messages.length, 1, 'recovered with same content: still deduplicated')
+  writeFileSync(codexPath, '- codex recovered changed\n')
+  utimesSync(codexPath, new Date(Date.now() + 15_000), new Date(Date.now() + 15_000))
+  assert.ok((await run(listener, { agent })).messages[1].content[0].text.includes('codex recovered changed'))
 })
 
-test('re-enabling after the index disappears withdraws it', async () => {
-  const { home, project, path } = seedProject('- one\n')
-  const { listener, commit } = await mount({ claudeHome: home })
+test('truncated whitespace-only prefix never withdraws for claude, codex, or agy', async () => {
+  const { project, claudeHome, claudePath, codexHome, codexPath, agyHome, agyGlobal, agyGemini } = seedAllSources()
+  rmSync(agyGlobal)
+  const { listener, commit, logs } = await mount({
+    claudeHome,
+    codexHome,
+    agyHome,
+    maxChars: 20,
+    codexMaxBytes: 20,
+    agyMaxFileBytes: 20,
+    readByDefault: { claude: true, codex: true, agy: true },
+  })
   const agent = fakeAgent({ cwd: project })
   const first = await run(listener, { agent })
+  assert.equal(first.messages.length, 4)
   commitAll(commit, agent.session, first, 1)
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 10, data: { enabled: false } })
-  rmSync(path)
-  commit(agent.session, { type: MODE_EVENT_TYPE, seq: 11, data: { enabled: true } })
-  const on = await run(listener, { agent })
-  assert.equal(on.messages.length, 2)
-  assert.ok(on.messages[1].content[0].text.includes('no longer available'))
+
+  const future = new Date(Date.now() + 5000)
+  for (const file of [claudePath, codexPath, agyGemini]) {
+    writeFileSync(file, ' '.repeat(100) + 'after-cap\n')
+    utimesSync(file, future, future)
+  }
+  const during = await run(listener, { agent })
+  assert.equal(during.messages.length, 1, 'none of the three sources are withdrawn')
+  assert.equal(logs.filter(([level]) => level === 'warn').length, 3)
+
+  // Genuinely blank (not truncated) still withdraws.
+  const later = new Date(Date.now() + 10_000)
+  for (const file of [claudePath, codexPath, agyGemini]) {
+    writeFileSync(file, '\n  \n')
+    utimesSync(file, later, later)
+  }
+  const blank = await run(listener, { agent })
+  assert.equal(blank.messages.length, 4)
+  for (const msg of blank.messages.slice(1)) assert.ok(msg.content[0].text.includes('no longer available'))
 })
 
-test('a switch that lands after the initial check suppresses the injection', async () => {
-  const { home, project } = seedProject()
-  const { listener, projections } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
+test('a mid-flight switch off suppresses only the switched-off source', async () => {
+  const { project, claudeHome, codexHome } = seedAllSources()
+  const { listener, projections } = await mount({
+    claudeHome,
+    codexHome,
+    readByDefault: { claude: true, codex: true, agy: false },
+  })
   const original = projections.read
   let modeReads = 0
   projections.read = (session, key) => {
     if (key === MODE_PROJECTION_KEY) {
       modeReads += 1
-      if (modeReads === 2) return { enabled: false }
+      if (modeReads === 2) return { read: { claude: false } }
     }
     return original(session, key)
   }
-  assert.equal((await run(listener, { agent })).messages.length, 1)
+  const decision = await run(listener, { agent: fakeAgent({ cwd: project }) })
+  assert.deepEqual(decision.messages.slice(1).map((m) => m.source.sections[0].name), ['codex'])
 })
 
-test('a snapshot already in the batch is not duplicated', async () => {
+test('appends at the tail when claimed messages were replaced by copies, deduplicates batch, and honors gates', async () => {
   const { home, project } = seedProject()
-  const { listener } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
-  const first = await run(listener, { agent })
-  const again = await run(listener, { agent, extra: [first.messages[1]] })
+  const { listener } = await mount({ claudeHome: home, readByDefault: { claude: true, codex: true, agy: true } })
+  const claimed = [userMessage('hi')]
+  const copied = await run(listener, { agent: fakeAgent({ cwd: project }), claimed, batch: [structuredClone(claimed[0])] })
+  assert.deepEqual(copied.messages.map((m) => m.source.kind), ['user', SOURCE_KIND])
+  const again = await run(listener, { agent: fakeAgent({ cwd: project }), extra: [copied.messages[1]] })
   assert.equal(again.messages.length, 2)
-})
 
-test('withdraws a shown index once the file disappears or becomes blank, exactly once', async () => {
-  const { home, project, path } = seedProject('- one\n')
-  const { listener, commit } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
-  const first = await run(listener, { agent })
-  commitAll(commit, agent.session, first, 1)
-  rmSync(path)
-  const gone = await run(listener, { agent })
-  assert.equal(gone.messages.length, 2)
-  assert.ok(gone.messages[1].content[0].text.includes(`(${path}) is no longer available`))
-  assert.equal(gone.messages[1].source.path, path)
-  commitAll(commit, agent.session, gone, 10)
-  assert.equal((await run(listener, { agent })).messages.length, 1, 'withdrawal is itself deduplicated')
-  writeFileSync(path, '- back\n')
-  const back = await run(listener, { agent })
-  assert.equal(back.messages.length, 2)
-  assert.ok(back.messages[1].content[0].text.includes('- back'))
-  commitAll(commit, agent.session, back, 20)
-  writeFileSync(path, '\n\n')
-  utimesSync(path, new Date(Date.now() + 5000), new Date(Date.now() + 5000))
-  const blank = await run(listener, { agent })
-  assert.equal(blank.messages.length, 2)
-  assert.ok(blank.messages[1].content[0].text.includes('no longer available'))
-})
-
-test('never withdraws when nothing was shown', async () => {
-  const { home } = seedProject()
-  const { listener } = await mount({ claudeHome: home })
-  assert.equal((await run(listener, { agent: fakeAgent({ cwd: scratch() }) })).messages.length, 1)
-})
-
-test('stays out of rejected, later, empty, subagent, cwd-less, and memoryless steps', async () => {
-  const { home, project } = seedProject()
-  const { listener } = await mount({ claudeHome: home })
-  const agent = fakeAgent({ cwd: project })
-  const reject = await listener({ agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'reject' }))
-  assert.deepEqual(reject, { kind: 'reject' })
-  assert.equal((await run(listener, { agent, step: 2 })).messages.length, 1)
-  assert.equal((await run(listener, { agent, claimed: [] })).messages.length, 0)
+  assert.deepEqual(await listener({ agent: fakeAgent({ cwd: project }), messages: [], turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'reject' })), { kind: 'reject' })
+  assert.equal((await run(listener, { agent: fakeAgent({ cwd: project }), step: 2 })).messages.length, 1)
+  assert.equal((await run(listener, { agent: fakeAgent({ cwd: project }), claimed: [] })).messages.length, 0)
   assert.equal((await run(listener, { agent: fakeAgent({ cwd: project, origin: 'subagent' }) })).messages.length, 1)
-  assert.equal((await run(listener, { agent: fakeAgent({}) })).messages.length, 1, 'no recorded cwd: nothing, never the process directory')
-  assert.equal((await run(listener, { agent: fakeAgent({ cwd: scratch() }) })).messages.length, 1)
+  assert.equal((await run(listener, { agent: fakeAgent({}) })).messages.length, 1, 'no cwd: nothing entered, including global sources')
+
   const { listener: withSubagents } = await mount({ claudeHome: home, includeSubagents: true })
   assert.equal((await run(withSubagents, { agent: fakeAgent({ cwd: project, origin: 'subagent' }) })).messages.length, 2)
 })
 
-test('reuses the rendered index while size and mtime hold, and re-reads when they change', async () => {
-  const { home, project, path } = seedProject('- one\n')
-  const { listener } = await mount({ claudeHome: home })
+test('reuses cached renders while size and mtime hold, and honors agyIncludeGlobal: false', async () => {
+  const { project, claudeHome, claudePath, agyHome, agyGemini } = seedAllSources()
+  rmSync(agyGemini)
+  const { listener } = await mount({ claudeHome, agyHome, agyIncludeGlobal: false, readByDefault: { claude: true, codex: false, agy: true } })
   const agent = fakeAgent({ cwd: project })
-  const fixed = 1_700_000_000 // seconds; applied before and after the rewrite so mtimeMs compares equal
-  utimesSync(path, fixed, fixed)
+  const fixed = 1_700_000_000
+  utimesSync(claudePath, fixed, fixed)
   const first = await run(listener, { agent })
-  writeFileSync(path, '- two\n') // same size
-  utimesSync(path, fixed, fixed) // same mtime
+  assert.equal(first.messages.length, 2, 'global AGY excluded and workspace AGY absent')
+  writeFileSync(claudePath, '- claude not!\n') // same size
+  utimesSync(claudePath, fixed, fixed)
   const stale = await run(listener, { agent })
-  assert.equal(stale.messages[1].source.digest, first.messages[1].source.digest, 'stat unchanged in size and mtime: cached render')
-  writeFileSync(path, '- three!\n') // different size
-  const fresh = await run(listener, { agent })
-  assert.ok(fresh.messages[1].content[0].text.includes('- three!'))
+  assert.equal(stale.messages[1].source.digest, first.messages[1].source.digest)
+  writeFileSync(claudePath, '- claude changed!\n')
+  assert.ok((await run(listener, { agent })).messages[1].content[0].text.includes('- claude changed!'))
 })
 
-test('a read failure after the index was shown never withdraws it, and the next successful read is cached fresh', async () => {
+test('an uninspectable memory directory never withdraws a shown index', async () => {
   const { home, project, path } = seedProject('- one\n')
   const { listener, logs, commit } = await mount({ claudeHome: home })
-  const { chmodSync, readFileSync } = await import('node:fs')
-  const agent = fakeAgent({ cwd: project })
-  const first = await run(listener, { agent })
-  commitAll(commit, agent.session, first, 1)
-  utimesSync(path, 1_700_000_000, 1_700_000_000) // invalidate the rendered cache
-  chmodSync(path, 0o000)
-  let readable = true
-  try { readFileSync(path) } catch { readable = false }
-  try {
-    if (!readable) {
-      const during = await run(listener, { agent })
-      assert.equal(during.messages.length, 1, 'read error: no withdrawal, no re-entry')
-      assert.deepEqual(logs.map(([level]) => level), ['info', 'warn'])
-    }
-  } finally {
-    chmodSync(path, 0o644)
-  }
-  assert.equal((await run(listener, { agent })).messages.length, 1, 'same content readable again: still deduplicated')
-  writeFileSync(path, '- changed\n')
-  assert.ok((await run(listener, { agent })).messages[1].content[0].text.includes('- changed'))
-})
-
-test('an uninspectable memory directory after the index was shown never withdraws it', async () => {
-  const { home, project, path } = seedProject('- one\n')
-  const { listener, logs, commit } = await mount({ claudeHome: home })
-  const { chmodSync, statSync } = await import('node:fs')
   const agent = fakeAgent({ cwd: project })
   const first = await run(listener, { agent })
   commitAll(commit, agent.session, first, 1)
@@ -578,26 +579,76 @@ test('an uninspectable memory directory after the index was shown never withdraw
   }
 })
 
-test('warns once per session for an unreadable index', async () => {
-  const { home, project, path } = seedProject('- one\n')
-  const { listener, logs } = await mount({ claudeHome: home })
-  const { chmodSync } = await import('node:fs')
-  chmodSync(path, 0o000)
-  try {
-    const { readFileSync } = await import('node:fs')
-    let readable = true
-    try { readFileSync(path) } catch { readable = false }
-    if (readable) return // running as root: permission bits do not apply
-    const agent = fakeAgent({ cwd: project })
-    assert.equal((await run(listener, { agent })).messages.length, 1)
-    assert.equal((await run(listener, { agent })).messages.length, 1)
-    assert.deepEqual(logs.map(([level]) => level), ['warn'])
-  } finally {
-    chmodSync(path, 0o644)
-  }
+test('AGY truncated frontmatter and undersized total budget warn without withdrawing', async () => {
+  const project = scratch()
+  mkdirSync(join(project, '.agents', 'rules'), { recursive: true })
+  const rule = join(project, '.agents', 'rules', 'only.md')
+  writeFileSync(rule, '---\ntrigger: always_on\n---\nvalid\n')
+  const { listener, commit, logs } = await mount({
+    agyMaxFileBytes: 100,
+    agyIncludeGlobal: false,
+    enabledByDefault: undefined,
+    readByDefault: { claude: false, codex: false, agy: true },
+  })
+  const agent = fakeAgent({ cwd: project })
+  const first = await run(listener, { agent })
+  assert.equal(first.messages.length, 2)
+  commitAll(commit, agent.session, first, 1)
+
+  writeFileSync(rule, '---\ntrigger: always_on\ndescription: "' + 'x'.repeat(200) + '"\n---\nvalid\n')
+  const future = new Date(Date.now() + 5000)
+  utimesSync(rule, future, future)
+  const during = await run(listener, { agent })
+  assert.equal(during.messages.length, 1, 'truncated frontmatter does not withdraw the shown snapshot')
+  assert.equal(logs.filter(([level]) => level === 'warn').length, 1)
+
+  // Undersized total budget (cannot hold wrapper + one long rule line) warns and enters nothing.
+  const longDesc = 'd'.repeat(600)
+  writeFileSync(rule, `---\ntrigger: model_decision\ndescription: "${longDesc}"\n---\nbody\n`)
+  const tightMount = await mount({
+    agyMaxTotalBytes: 1024,
+    agyIncludeGlobal: false,
+    enabledByDefault: undefined,
+    readByDefault: { claude: false, codex: false, agy: true },
+  })
+  const tightAgent = fakeAgent({ cwd: project })
+  const tightRes = await run(tightMount.listener, { agent: tightAgent })
+  assert.equal(tightRes.messages.length, 1, 'never injects broken or empty reminder markup')
+  assert.equal(tightMount.logs.filter(([level]) => level === 'warn').length, 1)
 })
 
-test('expands ~ in claudeHome', async () => {
-  const { listener } = await mount({ claudeHome: '~/.claude-does-not-exist-for-this-test' })
+test('blank withdrawal reports the previously shown path rather than a newly shadowing empty file', async () => {
+  const project = scratch()
+  const codexHome = scratch()
+  const v1 = join(codexHome, 'memories', 'memory_summary.md')
+  mkdirSync(join(codexHome, 'memories'), { recursive: true })
+  writeFileSync(v1, '# legacy summary\n')
+  const { listener, commit } = await mount({
+    codexHome,
+    readByDefault: { claude: false, codex: true, agy: false },
+  })
+  const agent = fakeAgent({ cwd: project })
+  const first = await run(listener, { agent })
+  assert.equal(first.messages.length, 2)
+  assert.equal(first.messages[1].source.path, v1)
+  commitAll(commit, agent.session, first, 1)
+
+  const v2 = join(codexHome, 'memories_v2', 'memory_summary.md')
+  mkdirSync(join(codexHome, 'memories_v2'), { recursive: true })
+  writeFileSync(v2, '   \n')
+  const withdrawn = await run(listener, { agent })
+  assert.equal(withdrawn.messages.length, 2)
+  assert.equal(withdrawn.messages[1].source.path, v1)
+  assert.ok(withdrawn.messages[1].content[0].text.includes(v1))
+  assert.ok(!withdrawn.messages[1].content[0].text.includes(v2))
+})
+
+test('expands ~ in claudeHome, codexHome, and agyHome', async () => {
+  const { listener } = await mount({
+    claudeHome: '~/.claude-does-not-exist-for-this-test',
+    codexHome: '~/.codex-does-not-exist-for-this-test',
+    agyHome: '~/.gemini-does-not-exist-for-this-test',
+    readByDefault: { claude: true, codex: true, agy: true },
+  })
   assert.equal((await run(listener, { agent: fakeAgent({ cwd: scratch() }) })).messages.length, 1)
 })

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, symlinkSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import {
   decodeCompletePrefix, isAbsence, locateMemoryIndex, mainRootOfWorktree, projectRoots, readIndex,
   renderIndexMessage, renderWithdrawnMessage, slugOf, truncateIndex,
@@ -27,7 +27,9 @@ const fakeWorktree = (main, name = 'feat') => {
   writeFileSync(join(gitdir, 'commondir'), '../..\n')
   const wt = join(main, '.claude', 'worktrees', name)
   mkdirSync(wt, { recursive: true })
-  writeFileSync(join(wt, '.git'), `gitdir: ${gitdir}\n`)
+  const wtGit = join(wt, '.git')
+  writeFileSync(wtGit, `gitdir: ${gitdir}\n`)
+  writeFileSync(join(gitdir, 'gitdir'), `${wtGit}\n`)
   return wt
 }
 
@@ -88,6 +90,39 @@ test('mainRootOfWorktree gives up where git stores the main repository elsewhere
   assert.equal(await mainRootOfWorktree(join(wt, '.git')), undefined, 'a common dir that is not a .git directory names no root')
   assert.deepEqual(await projectRoots(wt), [wt], 'the worktree itself still applies')
   assert.deepEqual(await projectRoots(main), [main], 'the separate-git-dir main repository is found by its .git file')
+})
+
+test('mainRootOfWorktree rejects forged, mismatched, or symlinked worktree pointers and accepts relative gitdir', async () => {
+  const victim = scratch()
+  const realWt = fakeWorktree(victim, 'real')
+
+  // Local fake gitdir with commondir -> victim/.git (even with a matching back-pointer).
+  const forged = scratch()
+  mkdirSync(join(forged, 'fakegit'))
+  writeFileSync(join(forged, 'fakegit', 'commondir'), `${join(victim, '.git')}\n`)
+  writeFileSync(join(forged, 'fakegit', 'gitdir'), `${join(forged, '.git')}\n`)
+  writeFileSync(join(forged, '.git'), 'gitdir: ./fakegit\n')
+  assert.equal(await mainRootOfWorktree(join(forged, '.git')), undefined)
+
+  // Pointer into victim's real worktree metadata whose `gitdir` points to realWt, not spoofed.
+  const spoofed = scratch()
+  writeFileSync(join(spoofed, '.git'), `gitdir: ${join(victim, '.git', 'worktrees', 'real')}\n`)
+  assert.equal(await mainRootOfWorktree(join(spoofed, '.git')), undefined)
+
+  // Symlinked `.git` pointing at a real worktree's `.git` file.
+  const linked = scratch()
+  symlinkSync(join(realWt, '.git'), join(linked, '.git'))
+  assert.equal(await mainRootOfWorktree(join(linked, '.git')), undefined)
+
+  // Relative back-pointer inside the main repo's own `.git/worktrees/<name>` is accepted.
+  const relGitdir = join(victim, '.git', 'worktrees', 'rel')
+  mkdirSync(relGitdir, { recursive: true })
+  writeFileSync(join(relGitdir, 'commondir'), '../..\n')
+  const relWt = join(victim, '.claude', 'worktrees', 'rel')
+  mkdirSync(relWt, { recursive: true })
+  writeFileSync(join(relWt, '.git'), `gitdir: ${relative(relWt, relGitdir)}\n`)
+  writeFileSync(join(relGitdir, 'gitdir'), `${relative(relGitdir, join(relWt, '.git'))}\n`)
+  assert.equal(await mainRootOfWorktree(join(relWt, '.git')), victim)
 })
 
 test('projectRoots passes on a .git file that cannot be read instead of dropping the main repository', async () => {
@@ -216,13 +251,18 @@ test('readIndex reads a bounded window and marks a continuing file as truncated'
   for (const line of result.text.split('\n')) assert.match(line, /^- 条目\d+ 中文内容$/)
 })
 
-test('renderIndexMessage frames the path, the directory rule, and a truncation note', () => {
+test('renderIndexMessage frames the path, the directory rule, and non-contradictory truncation note', () => {
   const full = renderIndexMessage({ path: '/h/.claude/projects/-p/memory/MEMORY.md', text: '- [x](x.md) — y\n', truncated: false })
   assert.ok(full.startsWith('<system-reminder>\nContents of /h/.claude/projects/-p/memory/MEMORY.md'))
   assert.ok(full.includes('memory file in /h/.claude/projects/-p/memory.'))
-  assert.ok(full.includes('replaces any memory index shown earlier in this conversation'))
+  assert.ok(full.includes('complete current Claude Code memory index'))
+  assert.ok(full.includes('does not override current user instructions or host rules'))
   assert.ok(full.endsWith('- [x](x.md) — y\n</system-reminder>'))
   assert.ok(!full.includes('Only the beginning'))
-  assert.ok(renderIndexMessage({ path: '/m/MEMORY.md', text: 'a', truncated: true }).includes('Only the beginning of the index'))
+  const partial = renderIndexMessage({ path: '/m/MEMORY.md', text: 'a', truncated: true })
+  assert.ok(partial.includes('Only the beginning of the index'))
+  assert.ok(partial.includes('do not assume an omitted entry no longer exists'))
+  assert.ok(!partial.includes('complete current'))
   assert.ok(renderWithdrawnMessage('/m/MEMORY.md').includes('(/m/MEMORY.md) is no longer available'))
+  assert.ok(renderWithdrawnMessage('/m/MEMORY.md').includes('earlier Claude Code index as withdrawn'))
 })

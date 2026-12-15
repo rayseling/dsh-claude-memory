@@ -8,7 +8,7 @@ Claude Code 的记忆目录 slug 取自仓库根路径(非字母数字字符全�
 
 ## Decision
 
-定位顺序:git 根 → linked worktree 的主仓库 → 工作目录;字面路径和真实路径各来一遍。主仓库按 git 自己的 `<gitdir>/commondir` 推:common dir 是某个仓库的 `.git` 目录时取其父目录,否则(`--separate-git-dir`)推不出、放弃。
+定位顺序:git 根 → linked worktree 的主仓库 → 工作目录;字面路径和真实路径各来一遍。主仓库按 git 自己的 `<gitdir>/commondir` 推:common dir 是某个仓库的 `.git` 目录时取其父目录,否则(`--separate-git-dir`)推不出、放弃。为防止不可信目录通过伪造 `.git` 或 `commondir` 重定向到磁盘上的任意仓库,拒绝符号链接形态的 `.git`,并校验规范 `gitdir` 直接位于 `<commondir>/worktrees/` 下且 `<gitdir>/gitdir` 反向指回当前 `.git` 文件。
 
 全部用 fs 判断,不 spawn git;只有 ENOENT/ENOTDIR 算"不存在",其它错误一律抛给 pre-step 去警告,绝不吞成"没有"。
 

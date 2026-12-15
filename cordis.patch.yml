@@ -6,8 +6,17 @@
       name: dsh-claude-memory
       config:
         # claudeHome: ~/.claude          Claude Code config directory
-        # maxLines: 200                  Claude Code's own index cap
-        # maxChars: 25000                Claude Code's own index cap
-        # includeSubagents: false        Claude Code gives subagents no memory
-        # enabledByDefault: false        switch position before /memory on|off; true loads like Claude Code
+        # maxLines: 200                  Claude Code index line cap
+        # maxChars: 25000                Claude Code index UTF-16 code-unit cap
+        # codexHome: ~/.codex            Codex config directory (memories_v2 / memories)
+        # codexMaxBytes: 10000           Codex memory_summary.md UTF-8 byte cap
+        # agyHome: ~/.gemini             Antigravity config directory
+        # agyMaxFileBytes: 24000         Antigravity per-file UTF-8 byte cap
+        # agyMaxTotalBytes: 32000        Antigravity total snapshot UTF-8 byte cap (min 1024)
+        # agyIncludeGlobal: true         include global rules under agyHome
+        # includeSubagents: false        subagent sessions receive no memory by default
+        # readByDefault:                 per-source defaults; legacy enabledByDefault still applies to claude
+        #   claude: false
+        #   codex: false
+        #   agy: false
         {}

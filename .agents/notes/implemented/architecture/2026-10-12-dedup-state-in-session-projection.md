@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-用 `ctx.sessionProjections.register` 注册 `claudeMemory` 投影:纯折叠,记录本插件最新一条在 surface 上的 snapshot 的 seq/digest/path。`user/message` 命中时更新;`surfaceOp.op === 'replace'` 且事件的 `sourceEventSeqs` 包含该 seq 时清空(宿主要求替换事件列出每个被遮蔽节点),压缩后因此会重新注入。pre-step 只经 `await register(...)` 得到的句柄 `stateOf(session)` 读;宿主 0.2.2-alpha.2 起按 key 的 `ctx.sessionProjections.stateOf(session, key)` 已弃用。
+用 `ctx.sessionProjections.register` 注册 `claudeMemory` 投影(`stateVersion: 3`):纯折叠,记录每个来源(`sources[id]`)最新一条仍在 surface 上的 snapshot 的 seq/digest/path。来源 id 取自 `source.sections[0].name`(缺失或为 `claude-memory` 的旧事件按 `claude` 折叠)。`user/message` 命中时只更新对应来源;`surfaceOp.op === 'replace'` 且 `sourceEventSeqs` 包含某来源的 seq 时只清空该来源(缺失 source 列表时按 `startSeq..endSeq` 兜底),压缩后仅重注被遮蔽的来源。pre-step 只经 `await register(...)` 得到的句柄 `stateOf(session)` 读;宿主 0.2.2-alpha.2 起按 key 的 `ctx.sessionProjections.stateOf(session, key)` 已弃用。
 
 `stateSchema` 是手写的 `{ parse }`。改了状态字段或折叠语义必须 bump `stateVersion`。
 
