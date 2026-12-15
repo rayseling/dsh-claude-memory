@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { lstatSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, lstatSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -144,6 +144,18 @@ test('parseFrontmatter distinguishes unclosed blocks from closed malformed block
   const unclosedQuote = parseFrontmatter('---\ntrigger: "unclosed\n---\n')
   assert.equal(unclosedQuote.malformed, true)
   assert.equal(unclosedQuote.unclosed, false)
+
+  const bom = parseFrontmatter('\uFEFF---\ntrigger: always_on\ndescription: "bom rule"\n---\nhello\n')
+  assert.equal(bom.hasFrontmatter, true)
+  assert.equal(bom.malformed, false)
+  assert.equal(bom.fields.trigger, 'always_on')
+  assert.equal(bom.body, 'hello\n')
+
+  for (const scalar of ['|', '>', '|-', '>-', '|+', '>2', '|-2 # comment']) {
+    const block = parseFrontmatter(`---\ntrigger: model_decision\ndescription: ${scalar}\n  folded\n---\n`)
+    assert.equal(block.malformed, true, `rejects block scalar ${scalar}`)
+    assert.equal(block.unclosed, false)
+  }
 })
 
 test('extractMarkdownLinks ignores fenced (backtick and tilde) and inline code while preserving code labels', () => {
@@ -219,6 +231,87 @@ test('locateAgyFiles enforces scope confinement, stable order, and skips AGENTS.
     join(mainRepo, 'sub', '.agents', 'rules', 'b.md'),
   ])
   assert.equal(warnings.length, 3, 'warns for global escape, workspace file escape, and workspace rules dir escape')
+})
+
+test('AGY rejects intra-repo symlinks (.env/.git/config/dirs), tolerates broken host AGENTS.md, supports BOM, and isolates GEMINI.md cache keys', async () => {
+  const repo = scratch()
+  git(repo, 'init', '-q')
+  writeFileSync(join(repo, '.env'), 'API_KEY=sk-secret-value\n')
+  symlinkSync('.env', join(repo, 'GEMINI.md'))
+  mkdirSync(join(repo, '.agents', 'rules'), { recursive: true })
+  symlinkSync('../.env', join(repo, '.agents', 'GEMINI.md'))
+  symlinkSync('../../.git/config', join(repo, '.agents', 'rules', 'gitcfg.md'))
+  mkdirSync(join(repo, 'secrets'))
+  writeFileSync(join(repo, 'secrets', 'r.md'), '---\ntrigger: always_on\n---\nleak\n')
+  symlinkSync(join(repo, 'secrets'), join(repo, '.agent'))
+
+  const warnings = []
+  const source = createAgySource({ agyHome: scratch(), maxFileBytes: 24_000, maxTotalBytes: 32_000, includeGlobal: false })
+  const res = await source.read({ cwd: repo, signal: new AbortController().signal, cache: new Map(), onWarn: (k, l) => warnings.push([k, l]) })
+  assert.deepEqual(res, { kind: 'missing' })
+  assert.equal(warnings.length, 4)
+
+  // Also reject a symlinked `.agents` directory pointing inside the repo.
+  rmSync(join(repo, '.agents'), { recursive: true })
+  symlinkSync('secrets', join(repo, '.agents'))
+  const dirWarnings = []
+  assert.deepEqual(
+    await source.read({ cwd: repo, signal: new AbortController().signal, cache: new Map(), onWarn: (k, l) => dirWarnings.push([k, l]) }),
+    { kind: 'missing' },
+  )
+  assert.ok(dirWarnings.some(([, line]) => line.includes('skipping symlinked AGY directory')))
+
+  // Self-looping host AGENTS.md warns for dedup but does not abort valid BOM-prefixed AGY rules.
+  const repo2 = scratch()
+  git(repo2, 'init', '-q')
+  symlinkSync('AGENTS.md', join(repo2, 'AGENTS.md'))
+  mkdirSync(join(repo2, '.agents', 'rules'), { recursive: true })
+  writeFileSync(join(repo2, '.agents', 'rules', 'bom.md'), '\uFEFF---\ntrigger: always_on\n---\nBOM_OK\n')
+  writeFileSync(join(repo2, 'GEMINI.md'), '\uFEFF# BOM Gemini\n')
+  const loopWarnings = []
+  const res2 = await source.read({ cwd: repo2, signal: new AbortController().signal, cache: new Map(), onWarn: (k, l) => loopWarnings.push([k, l]) })
+  assert.equal(res2.kind, 'text')
+  assert.ok(res2.text.includes('BOM_OK'))
+  assert.ok(res2.text.includes('# BOM Gemini'))
+  assert.ok(!res2.text.includes('\uFEFF'))
+  assert.ok(loopWarnings.some(([, line]) => line.includes('ignoring unreadable host instruction file')))
+
+  // Full and truncated UTF-8 reads both strip a single leading BOM identically,
+  // including truncated BOM rules (keeping frontmatter intact or returning error mid-fence).
+  const bomFile = join(repo2, 'bom-check.md')
+  const bomPayload = '\uFEFF---\ntrigger: always_on\n---\nline1\n' + 'x'.repeat(200) + '\n'
+  writeFileSync(bomFile, bomPayload)
+  const st = lstatSync(bomFile)
+  assert.equal((await readBoundedUtf8(bomFile, 1_000)).text.startsWith('---'), true)
+  assert.equal((await readBoundedUtf8(bomFile, 40)).text.startsWith('---'), true)
+  assert.equal((await readVerifiedBoundedUtf8(bomFile, 1_000, { dev: st.dev, ino: st.ino })).text.startsWith('---'), true)
+  assert.equal((await readVerifiedBoundedUtf8(bomFile, 40, { dev: st.dev, ino: st.ino })).text.startsWith('---'), true)
+  const bomTruncRepo = scratch()
+  mkdirSync(join(bomTruncRepo, '.agents', 'rules'), { recursive: true })
+  writeFileSync(join(bomTruncRepo, '.agents', 'rules', 'r.md'), bomPayload)
+  const truncSrc = createAgySource({ agyHome: scratch(), maxFileBytes: 60, maxTotalBytes: 32_000, includeGlobal: false })
+  const bomTruncRes = await truncSrc.read({ cwd: bomTruncRepo, signal: new AbortController().signal, cache: new Map(), onWarn: () => {} })
+  assert.equal(bomTruncRes.kind, 'text')
+  assert.ok(bomTruncRes.text.includes('line1'))
+  assert.ok(!bomTruncRes.text.includes('\uFEFF'))
+
+  // Shared cache must distinguish `.agents/AGENTS.md` from `GEMINI.md` even on the same inode.
+  const sharedCache = new Map()
+  const repoA = scratch()
+  mkdirSync(join(repoA, '.agents'), { recursive: true })
+  const agentsFile = join(repoA, '.agents', 'AGENTS.md')
+  writeFileSync(agentsFile, '# shared\n- [Covered](.agents/rules/c.md)\n')
+  const repoB = scratch()
+  mkdirSync(join(repoB, '.agents', 'rules'), { recursive: true })
+  linkSync(agentsFile, join(repoB, 'GEMINI.md'))
+  writeFileSync(join(repoB, '.agents', 'rules', 'c.md'), '---\ntrigger: model_decision\ndescription: "should dedup"\n---\nbody\n')
+  await source.read({ cwd: repoA, signal: new AbortController().signal, cache: sharedCache, onWarn: () => {} })
+  const resB = await source.read({ cwd: repoB, signal: new AbortController().signal, cache: sharedCache, onWarn: () => {} })
+  assert.equal(resB.kind, 'text')
+  assert.ok(!resB.text.includes('should dedup'), 'GEMINI.md link deduplication holds despite prior same-inode AGENTS.md cache entry')
+  const keys = [...sharedCache.keys()]
+  assert.ok(keys.some((k) => k.startsWith('agy:file:s:')))
+  assert.ok(keys.some((k) => k.startsWith('agy:file:g:')))
 })
 
 test('AGY worktree fallback runs only after classification and respects blank/error files', async () => {
@@ -360,11 +453,11 @@ test('renderAgySnapshot breaks equal-size ties by path, trims index lines, and r
     { path: '/r/b.md', realPath: '/r/b.md', entry: { kind: 'inline', description: 'B', body, truncated: false, bytes: 400, isGeminiMd: false } },
     { path: '/r/a.md', realPath: '/r/a.md', entry: { kind: 'inline', description: 'A', body, truncated: false, bytes: 400, isGeminiMd: false } },
   ]
-  const out = renderAgySnapshot(items, 1_300)
-  assert.ok(out !== null && Buffer.byteLength(out, 'utf8') <= 1_300)
+  const out = renderAgySnapshot(items, 1_360)
+  assert.ok(out !== null && Buffer.byteLength(out, 'utf8') <= 1_360)
   assert.ok(out.includes('`/r/a.md` (always_on, demoted to save budget)'))
   assert.ok(out.includes('### /r/b.md'))
-  assert.equal(renderAgySnapshot([...items].reverse(), 1_300)?.includes('`/r/a.md` (always_on, demoted to save budget)'), true)
+  assert.equal(renderAgySnapshot([...items].reverse(), 1_360)?.includes('`/r/a.md` (always_on, demoted to save budget)'), true)
 
   // Budgets too small for wrapper or even one visible rule return null instead of broken tags.
   assert.equal(renderAgySnapshot(items, 16), null)

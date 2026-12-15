@@ -12,7 +12,7 @@ Read-only cross-agent memory reader for DeepSeek Harness covering Claude Code, C
 | `codex` | **全局 · 跨项目** | `<codexHome>/memories_v2/memory_summary.md`（回退 `memories/memory_summary.md`） | 10,000 UTF-8 字节 |
 | `agy` | 项目及全局 | 全局 `{AGENTS,GEMINI}.md`、`config/{AGENTS,GEMINI}.md`、`config/rules/*.md`；工作区 `GEMINI.md`、`.agents/{AGENTS,GEMINI}.md`、`.{agents,agent}/rules/*.md`（跳过 `<dir>/AGENTS.md`） | 单文件 24,000 B；总计 32,000 B |
 
-- **AGY 渐进披露与去重**：`always_on` 与独立文件内联正文；`model_decision` 与 `glob` 输出按需索引行（`glob` 保留匹配条件）；`manual` 与非法 `trigger` 跳过。已内联 `GEMINI.md` 中通过 Markdown 链接覆盖的 `model_decision` 规则不重复列出；`GEMINI.md` 截断或降级时自动补回未覆盖索引。超限时优先将大文件降级为指针。符号链接限制在各自根范围内,不跟随链接读外部文件。
+- **AGY 渐进披露与去重**：`always_on` 与独立文件内联正文；`model_decision` 与 `glob` 输出按需索引行（`glob` 保留匹配条件）；`manual` 与非法 `trigger` 跳过。已内联 `GEMINI.md` 中通过 Markdown 链接覆盖的 `model_decision` 规则不重复列出；`GEMINI.md` 截断或降级时自动补回未覆盖索引。超限时优先将大文件降级为指针。拒绝符号链接（含根内链接,仅静默跳过指向同目录 `AGENTS.md`/`CLAUDE.md` 的链接）,不跟随链接读外部文件。
 - **独立快照与撤回**：每个启用来源各自注入一条 `user/message`（`kind: 'plugin:claude-memory'`、`form: 'snapshot'`、`sections[0].name` 为来源 id）,紧跟本轮用户消息之后。去重、更新、错误隔离与撤回互不干扰；截断文案与完整文案分离；读失败或截断前缀全为空白仅警告、不撤回。
 - **按来源开关**：默认全部关闭。命令 `/memory [claude|codex|agy|all] on|off | status`（`/memory on` 仅开 `claude`, `/memory off` 全关）,每次变更写入一条原子 `{ read }` 记录,关闭不删除已展示内容。Web composer 模型选择旁提供 `记忆：关 ▾` / `记忆：n/3 ▾` 多选菜单（标明 Codex 为跨项目）。
 - **只读与边界**：不写任何外部文件、不读 SQLite、不纳入 Skills 与原始聊天日志。子代理默认不注入；无 `header.cwd` 不注入。详见 [多来源设计](.agents/notes/implemented/feature/2026-12-15-multi-source-memory.md)。
@@ -44,6 +44,7 @@ pnpm add link:/path/to/dsh-claude-memory
 
 ## 升级注意
 
+- 0.2.0 起 `maxBytes` 改名 `maxChars`（UTF-16 单位）；0.3.0 起 `/memory` 需 `appendPluginRecord`。
 - 0.4.0 起默认关（[指南](docs/upgrade-guide/v0.3.0/memory-default-off/guide.md)）；0.5.0 起需 dsh ≥ 0.2.2-alpha.2；0.6.0 起需 dsh ≥ 0.2.3-alpha.4。
 - 0.7.0 起新增 `codex`/`agy` 来源、投影升至 `stateVersion: 3`、wire view 改为 `{ sources }`（[指南](docs/upgrade-guide/v0.6.0/multi-source-memory/guide.md)）。
 

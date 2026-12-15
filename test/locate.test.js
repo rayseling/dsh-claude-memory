@@ -123,6 +123,20 @@ test('mainRootOfWorktree rejects forged, mismatched, or symlinked worktree point
   writeFileSync(join(relWt, '.git'), `gitdir: ${relative(relWt, relGitdir)}\n`)
   writeFileSync(join(relGitdir, 'gitdir'), `${relative(relGitdir, join(relWt, '.git'))}\n`)
   assert.equal(await mainRootOfWorktree(join(relWt, '.git')), victim)
+
+  // Bare repo whose directory is literally named `.git` has no main working tree.
+  const bareParent = scratch()
+  const bareGit = join(bareParent, '.git')
+  git(bareParent, 'init', '-q', '--bare', bareGit)
+  const bareWt = fakeWorktree(bareParent, 'bw')
+  assert.equal(await mainRootOfWorktree(join(bareWt, '.git')), undefined)
+
+  // Repository whose `core.worktree` points elsewhere than dirname(realCommon).
+  const sepParent = scratch()
+  const sepWt = fakeWorktree(sepParent, 'sw')
+  const elsewhere = scratch()
+  writeFileSync(join(sepParent, '.git', 'config'), `[core]\n\tbare = false\n\tworktree = ${elsewhere}\n`)
+  assert.equal(await mainRootOfWorktree(join(sepWt, '.git')), undefined)
 })
 
 test('projectRoots passes on a .git file that cannot be read instead of dropping the main repository', async () => {
@@ -185,7 +199,11 @@ test('truncateIndex keeps whole text under both caps', () => {
   assert.deepEqual(truncateIndex('a\nb\nc\n', limits), { text: 'a\nb\nc\n', truncated: false })
 })
 
-test('truncateIndex caps lines first', () => {
+test('truncateIndex caps lines first and does not count a trailing newline as an extra line', () => {
+  const exact = Array.from({ length: 200 }, (_, index) => `line ${index}`).join('\n') + '\n'
+  assert.deepEqual(truncateIndex(exact, limits), { text: exact, truncated: false })
+  const extraBlank = exact + '\n'
+  assert.equal(truncateIndex(extraBlank, limits).truncated, true)
   const text = Array.from({ length: 300 }, (_, index) => `line ${index}`).join('\n')
   const result = truncateIndex(text, limits)
   assert.equal(result.text.split('\n').length, 200)

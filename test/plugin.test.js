@@ -602,6 +602,13 @@ test('AGY truncated frontmatter and undersized total budget warn without withdra
   assert.equal(during.messages.length, 1, 'truncated frontmatter does not withdraw the shown snapshot')
   assert.equal(logs.filter(([level]) => level === 'warn').length, 1)
 
+  // Adding a UTF-8 BOM to the same valid rule neither withdraws nor re-injects.
+  writeFileSync(rule, '\uFEFF---\ntrigger: always_on\n---\nvalid\n')
+  const bomTime = new Date(Date.now() + 10_000)
+  utimesSync(rule, bomTime, bomTime)
+  const afterBom = await run(listener, { agent })
+  assert.equal(afterBom.messages.length, 1, 'BOM-prefixed identical rule does not withdraw or duplicate')
+
   // Undersized total budget (cannot hold wrapper + one long rule line) warns and enters nothing.
   const longDesc = 'd'.repeat(600)
   writeFileSync(rule, `---\ntrigger: model_decision\ndescription: "${longDesc}"\n---\nbody\n`)
@@ -641,6 +648,22 @@ test('blank withdrawal reports the previously shown path rather than a newly sha
   assert.equal(withdrawn.messages[1].source.path, v1)
   assert.ok(withdrawn.messages[1].content[0].text.includes(v1))
   assert.ok(!withdrawn.messages[1].content[0].text.includes(v2))
+})
+
+test('mode wire view reuses frozen object references across unchanged resolved switches', async () => {
+  const { modeDefinition } = await mount({
+    enabledByDefault: true,
+    readByDefault: { claude: undefined, codex: false, agy: false },
+  })
+  const vUnset = modeDefinition.wire.view(MODE_UNSET)
+  const vUnknown = modeDefinition.wire.view({ read: { future: true } })
+  const vExplicitDefault = modeDefinition.wire.view({ read: { claude: true, codex: false } })
+  const vChanged = modeDefinition.wire.view({ read: { claude: true, codex: true } })
+  const vChangedAgain = modeDefinition.wire.view({ read: { codex: true, future: false } })
+  assert.equal(Object.is(vUnset, vUnknown), true)
+  assert.equal(Object.is(vUnset, vExplicitDefault), true)
+  assert.equal(Object.is(vUnset, vChanged), false)
+  assert.equal(Object.is(vChanged, vChangedAgain), true)
 })
 
 test('expands ~ in claudeHome, codexHome, and agyHome', async () => {

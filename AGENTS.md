@@ -17,7 +17,7 @@ dsh-claude-memory 是 DeepSeek Harness(dsh) 的只读跨 Agent 记忆插件:在�
 - 宿主接口只用六个:`agent/pre-step`(必须 `await next()`)、`session.header.cwd/origin`、`ctx.sessionProjections.register`→句柄 `stateOf`、`createUserMessage`、可选 `ctx.commands.register`、`appendPluginRecord('plugin:claude-memory/mode')`。不碰同步读历史接口。
 - 配置走 `@deepseek-ai/schemastery` 的 `Config`;`readByDefault.claude` 不设 `.default(false)`,运行时再回退到兼容键 `enabledByDefault` 与 `false`。
 - `dsh.client` 指向手写 `src/client.js`(无构建,`__ModuleLoader__.load` 闭包);缺失或语法错误会让 `dsh web` 起不来,改完重启 `profile:web`。
-- 测试用 `node --test`,不启动 dsh:`test/locate.test.js`、`test/sources.test.js` 用临时目录,`test/plugin.test.js` 驱动假 ctx/agent 与真实 Session/投影。本地依赖需在 gitignored 的 `node_modules` 解析 `~/.dsh/profiles/node_modules` 以及 `deepseek-harness/packages/core/session-{store,data}`。
+- 测试用 `node --test`,不启动 dsh:`test/locate.test.js`、`test/sources.test.js` 用临时目录,`test/plugin.test.js` 驱动假 ctx/agent 与真实 Session/投影,`test/client.test.js` 验证前端闭包与导出。本地依赖需在 gitignored 的 `node_modules` 解析 `~/.dsh/profiles/node_modules` 以及 `deepseek-harness/packages/core/session-{store,data}`。
 
 ## 安装与验证
 

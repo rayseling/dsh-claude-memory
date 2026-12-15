@@ -20,7 +20,7 @@ Status: implemented
 
 [src/client.js](../../../../src/client.js) 为无构建 `__ModuleLoader__.load` 闭包,在 `conversation.input.right`(`order: 0`)注册 `MemoryMenu`。
 
-- 服务端 wire view 为 `{ sources: [{ id, enabled }] }`;`useProjection('claudeMemoryMode')` 缺失或不含数组 `sources`(旧服务端)以及子代理会话下静默返回 `null`。
+- 服务端 wire view 为 `{ sources: [{ id, enabled }] }`,按解析后的 3 位布尔向量复用冻结对象引用(最多 8 份),满足宿主 `Object.is` 去重契约;`useProjection('claudeMemoryMode')` 缺失或不含数组 `sources`(旧服务端)以及子代理会话下静默返回 `null`。
 - 触发按钮全关显示 `记忆：关 ▾`,开启时显示 `记忆：{enabled}/{total} ▾`(数字仅表示允许读取的来源数,避免工具栏过宽)。
 - 下拉菜单按 view 渲染 `menuitemcheckbox` 行并展示作用范围副标题(Claude Code `当前项目记忆`、Codex `全局记忆 · 跨项目`、Antigravity `项目及全局规则`),底部提供 `全部开启` / `全部关闭`(分别调用 `/memory all on` / `/memory all off`)。支持点击外部与 `Esc` 关闭;切换会话或 `sources` 变化时清空 `busy`/`error`。执行前经 `remote.commands.list` 校验 `definitionId`。
 
@@ -33,4 +33,4 @@ Status: implemented
 ## Consequences
 
 - **收益**：用户可在单会话内按需组合三个来源,批量开关原子生效,旧配置与旧日志平滑保留对 Claude Code 的选择。
-- **代价**：`claudeMemoryMode` 升至 `stateVersion: 3`,旧 checkpoint 丢弃并从日志重算;wire view 形态从 `{ enabled }` 变为 `{ sources }`,新客户端面对旧服务端会隐藏菜单直至服务端重启;shipped headless/ACP 无命令 adapter 时仍只能依赖 `readByDefault` / `enabledByDefault`。
+- **代价**：`claudeMemoryMode` 升至 `stateVersion: 3`,旧 checkpoint 丢弃并从日志重算;wire view 形态从 `{ enabled }` 变为 `{ sources }`,新客户端面对旧服务端会隐藏菜单,未刷新的 0.6.0 页面面对新服务端则会把 `{ sources }` 误判为开启并一直显示“开”(需重启后刷新浏览器);shipped headless/ACP 无命令 adapter 时仍只能依赖 `readByDefault` / `enabledByDefault`;`peerDependencies` 中的预发布范围按 semver 只匹配同 `major.minor.patch` 的预发布版,后续新 minor/patch 预发布可能被 pnpm 判为不满足,正式版不受影响。

@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { delimiter, dirname, join } from 'node:path'
 import { COMMAND_DEFINITION_ID } from '../src/index.js'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
@@ -224,4 +226,48 @@ test('client bundle registers the memory menu, validates command ownership, and 
     harness.unmount()
     delete globalThis.document
   }
+})
+
+test('package.json exposes the web client bundle and ships src/', () => {
+  assert.equal(pkg.exports['./client'], './src/client.js')
+  assert.equal(pkg.dsh?.client?.platform, 'web')
+  assert.ok(Array.isArray(pkg.files) && pkg.files.includes('src'))
+  assert.equal(existsSync(new URL(pkg.exports['./client'], new URL('../', import.meta.url))), true)
+})
+
+function loadNpmSemver() {
+  const req = createRequire(import.meta.url)
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue
+    const npmBin = join(dir, 'npm')
+    if (!existsSync(npmBin)) continue
+    try {
+      const npmRoot = dirname(dirname(realpathSync(npmBin)))
+      return req(join(npmRoot, 'node_modules', 'semver'))
+    } catch {
+      // Try next PATH entry.
+    }
+  }
+  return undefined
+}
+
+test('package.json host dependency ranges satisfy supported prerelease and stable versions', (t) => {
+  const semver = loadNpmSemver()
+  if (semver === undefined) {
+    t.skip('npm bundled semver not found on PATH')
+    return
+  }
+  const hostDeps = [
+    ...Object.entries(pkg.peerDependencies ?? {}),
+    ...Object.entries(pkg.devDependencies ?? {}),
+  ].filter(([name]) => name.startsWith('@deepseek-ai/dsh-'))
+  assert.ok(hostDeps.length >= 6)
+  for (const [name, range] of hostDeps) {
+    assert.equal(semver.satisfies('0.2.3-alpha.4', range), true, `${name}@${range} should satisfy 0.2.3-alpha.4`)
+    assert.equal(semver.satisfies('0.3.0-rc.2', range), true, `${name}@${range} should satisfy 0.3.0-rc.2`)
+    assert.equal(semver.satisfies('0.3.0', range), true, `${name}@${range} should satisfy 0.3.0`)
+    assert.equal(semver.satisfies('0.4.0', range), true, `${name}@${range} should satisfy 0.4.0`)
+  }
+  assert.equal(semver.satisfies('3.20.0', pkg.peerDependencies['@deepseek-ai/schemastery']), true)
+  assert.equal(semver.satisfies('4.2.0', pkg.devDependencies['@deepseek-ai/cordis']), true)
 })

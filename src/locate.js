@@ -171,13 +171,45 @@ async function gitdirOf(gitFile) {
 }
 
 /**
+ * Whether `<realCommon>/config` marks the repository bare or points
+ * `core.worktree` somewhere other than `expectedRoot`. An absent config file
+ * is treated as a standard non-bare layout.
+ */
+async function hasNonMatchingWorktreeConfig(realCommon, expectedRoot) {
+  const configText = await readOrAbsent(join(realCommon, 'config'))
+  if (configText === undefined) return false
+  let inCore = false
+  for (const rawLine of configText.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line === '' || line.startsWith('#') || line.startsWith(';')) continue
+    if (line.startsWith('[')) {
+      inCore = /^\[core\]$/i.test(line)
+      continue
+    }
+    if (!inCore) continue
+    const match = /^([A-Za-z0-9-]+)\s*=\s*(.+)$/.exec(line)
+    if (match === null) continue
+    const key = match[1].toLowerCase()
+    const value = match[2].replace(/\s+[#;].*$/, '').trim().replace(/^"(.*)"$/, '$1')
+    if (key === 'bare' && /^(?:true|yes|on|1)$/i.test(value)) return true
+    if (key === 'worktree' && value !== '') {
+      const target = isAbsolute(value) ? value : resolve(realCommon, value)
+      if (await realpathOrAbsent(target) !== expectedRoot) return true
+    }
+  }
+  return false
+}
+
+/**
  * Main repository root for a linked worktree's `.git` file, resolved via git's
- * `<gitdir>/commondir`. A main repository using `--separate-git-dir` has no
- * derivable root, and a `.git` file that is itself a separate git directory is
- * not a worktree. Rejects symlinked `.git` entries and requires the canonical
- * `gitdir` to sit directly under `<commondir>/worktrees/` with a `gitdir` file
- * pointing back to `gitFile`, so an untrusted directory cannot redirect reads
- * to an arbitrary repository on disk.
+ * `<gitdir>/commondir`. A main repository using `--separate-git-dir` (whose
+ * common dir is not literally named `.git` or declares a different
+ * `core.worktree`) or a bare repository has no derivable root, and a `.git`
+ * file that is itself a separate git directory is not a worktree. Rejects
+ * symlinked `.git` entries and requires the canonical `gitdir` to sit directly
+ * under `<commondir>/worktrees/` with a `gitdir` file pointing back to
+ * `gitFile`, so an untrusted directory cannot redirect reads to an arbitrary
+ * repository on disk.
  * @param {string} gitFile - path of the `.git` file.
  * @returns {Promise<string | undefined>} the main repository root, or undefined when none can be derived.
  */
@@ -206,7 +238,9 @@ export async function mainRootOfWorktree(gitFile) {
   if (backRaw === '') return undefined
   const backPath = isAbsolute(backRaw) ? backRaw : resolve(realGitdir, backRaw)
   if (await realpathOrAbsent(backPath) !== realGitFile) return undefined
-  return dirname(realCommon)
+  const candidateRoot = dirname(realCommon)
+  if (await hasNonMatchingWorktreeConfig(realCommon, candidateRoot)) return undefined
+  return candidateRoot
 }
 
 /**
@@ -280,9 +314,9 @@ export async function readPrefix(path, maxBytes) {
  */
 export function truncateIndex(text, { maxLines, maxChars }) {
   const lines = text.split('\n')
-  const kept = lines.length > maxLines ? lines.slice(0, maxLines) : lines
-  let out = kept.join('\n')
-  let truncated = kept.length < lines.length
+  const lineCount = text.endsWith('\n') ? lines.length - 1 : lines.length
+  let out = lineCount > maxLines ? lines.slice(0, maxLines).join('\n') : text
+  let truncated = lineCount > maxLines
   if (out.length > maxChars) {
     out = out.slice(0, maxChars)
     const newline = out.lastIndexOf('\n')
@@ -315,6 +349,16 @@ export function truncateBytes(text, maxBytes) {
 }
 
 /**
+ * Decode a complete UTF-8 buffer and strip a single leading UTF-8 BOM so full
+ * reads match `TextDecoder('utf-8')` used by {@link decodeCompletePrefix} on
+ * truncated reads.
+ */
+function decodeUtf8(buffer) {
+  const text = buffer.toString('utf8')
+  return text.startsWith('\uFEFF') ? text.slice(1) : text
+}
+
+/**
  * Read a bounded prefix of a file and apply {@link truncateIndex}. At most
  * `3 * maxChars + 1` bytes leave the disk (a UTF-16 code unit needs at most
  * three UTF-8 bytes).
@@ -324,7 +368,7 @@ export function truncateBytes(text, maxBytes) {
  */
 export async function readIndex(path, limits) {
   const { buffer, partial } = await readPrefix(path, 3 * limits.maxChars)
-  const decoded = partial ? decodeCompletePrefix(buffer) : buffer.toString('utf8')
+  const decoded = partial ? decodeCompletePrefix(buffer) : decodeUtf8(buffer)
   const bounded = truncateIndex(decoded, limits)
   // A window that stops mid-file cannot vouch for its last line.
   if (partial && !bounded.truncated) {
@@ -343,7 +387,7 @@ export async function readIndex(path, limits) {
  */
 export async function readBoundedUtf8(path, maxBytes) {
   const { buffer, partial } = await readPrefix(path, maxBytes)
-  if (!partial) return { text: buffer.toString('utf8'), truncated: false }
+  if (!partial) return { text: decodeUtf8(buffer), truncated: false }
   const decoded = decodeCompletePrefix(buffer.subarray(0, maxBytes))
   const newline = decoded.lastIndexOf('\n')
   return { text: newline > 0 ? decoded.slice(0, newline) : decoded, truncated: true }
@@ -372,7 +416,7 @@ export async function readVerifiedBoundedUtf8(realPath, maxBytes, expected) {
   } finally {
     await handle.close()
   }
-  if (!partial) return { text: buffer.toString('utf8'), truncated: false }
+  if (!partial) return { text: decodeUtf8(buffer), truncated: false }
   const decoded = decodeCompletePrefix(buffer.subarray(0, maxBytes))
   const newline = decoded.lastIndexOf('\n')
   return { text: newline > 0 ? decoded.slice(0, newline) : decoded, truncated: true }

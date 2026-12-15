@@ -357,6 +357,23 @@ export async function apply(ctx, config) {
     apply: applyProjection,
   })
 
+  // Reuse frozen view objects keyed by the resolved switch vector so the host's
+  // `Object.is` comparison suppresses redundant publishes across writes to
+  // unknown keys or explicit values matching defaults (at most 2^SOURCES.length entries).
+  const modeViews = new Map()
+  const modeViewOf = (state) => {
+    const resolved = resolveRead(state)
+    const key = SOURCES.map((id) => (resolved[id] ? '1' : '0')).join('')
+    let cached = modeViews.get(key)
+    if (cached === undefined) {
+      cached = Object.freeze({
+        sources: Object.freeze(SOURCES.map((id) => Object.freeze({ id, enabled: resolved[id] }))),
+      })
+      modeViews.set(key, cached)
+    }
+    return cached
+  }
+
   const modeProjection = await ctx.sessionProjections.register({
     key: MODE_PROJECTION_KEY,
     stateVersion: 3,
@@ -365,10 +382,7 @@ export async function apply(ctx, config) {
     apply: applyModeProjection,
     wire: {
       viewSchema: modeViewSchema,
-      view: (state) => {
-        const resolved = resolveRead(state)
-        return { sources: SOURCES.map((id) => ({ id, enabled: resolved[id] })) }
-      },
+      view: modeViewOf,
     },
   })
 
